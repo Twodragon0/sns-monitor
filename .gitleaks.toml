@@ -1,0 +1,16 @@
+# Keep the default gitleaks rules and allow only reviewed false positives.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed false positives (2026-12-26): test fixtures, a Kubernetes toleration key and a public OAuth URL"
+regexes = [
+  # backend/tests/test_error_paths.py: fake JWT in an error-path test
+  '''eyJ[A-Za-z0-9_-]+\.valid\.signature''',
+  # frontend AuthPanel test fixture
+  '''sk-proj-test123''',
+  # helm cronjob tolerations
+  '''low-priority-arm-al2023''',
+  # backend/app/api/auth.py: public authorize endpoint, not a credential
+  '''https://claude\.ai/oauth/authorize''',
+]
