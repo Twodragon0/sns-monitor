@@ -4,13 +4,14 @@ useDefault = true
 
 [allowlist]
 description = "Reviewed false positives (2026-12-26): test fixtures, a Kubernetes toleration key and a public OAuth URL"
+# Each pattern is anchored so it matches only the exact reviewed value, not a longer secret that starts with it.
 regexes = [
   # backend/tests/test_error_paths.py: fake JWT in an error-path test
-  '''eyJ[A-Za-z0-9_-]+\.valid\.signature''',
+  '''^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.valid\.signature$''',
   # frontend AuthPanel test fixture
-  '''sk-proj-test123''',
+  '''^sk-proj-test123$''',
   # helm cronjob tolerations
-  '''low-priority-arm-al2023''',
+  '''^low-priority-arm-al2023$''',
   # backend/app/api/auth.py: public authorize endpoint, not a credential
-  '''https://claude\.ai/oauth/authorize''',
+  '''^https://claude\.ai/oauth/authorize$''',
 ]
