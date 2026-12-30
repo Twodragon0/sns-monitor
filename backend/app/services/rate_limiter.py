@@ -7,6 +7,8 @@ import logging
 import os
 from datetime import datetime, timezone, timedelta
 
+from ..config import Config
+
 logger = logging.getLogger(__name__)
 
 KST = timezone(timedelta(hours=9))
@@ -22,7 +24,7 @@ class RateLimiterService:
     _RATE_KEY_TPL = "sns:{service}:count:{window}"
 
     _API_LIMITS = {
-        "naver_search": {"limit": 25000, "window": "daily", "ttl": 90000},
+        "naver_search": {"limit": Config.NAVER_SEARCH_DAILY_LIMIT, "window": "daily", "ttl": 90000},
         "youtube": {"limit": 10000, "window": "daily", "ttl": 90000},
         "reddit": {"limit": 600, "window": "10min", "ttl": 660},
     }

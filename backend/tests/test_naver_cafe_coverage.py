@@ -493,6 +493,9 @@ class TestNaverSearchCafeArticles:
         resp = _make_resp(ok=True, json_data={"items": items})
         analyzer._session.get = MagicMock(return_value=resp)
         result = analyzer._naver_search_cafe_articles("Python", "test cafe", "99999")
+        # Naver rejects display above 20 and drops sort=date from 2027-01-25.
+        params = analyzer._session.get.call_args.kwargs["params"]
+        assert params == {"query": "Python", "display": 20, "start": 1}
         assert result is not None
         assert len(result) == 1
         assert "Python Tutorial" in result[0]["text"]

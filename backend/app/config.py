@@ -10,6 +10,21 @@ import secrets
 logger = logging.getLogger(__name__)
 
 
+def _positive_int_env(name, default):
+    """Integer env variable, or default when it is unset, malformed or below 1."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        logger.warning("%s must be a positive integer; using %d", name, default)
+        return default
+    return value
+
+
 class Config:
     """Flask and application configuration. Do not set FLASK_DEBUG=true in production."""
 
@@ -87,6 +102,9 @@ class Config:
     # Naver Search API (for cafe article search: https://developers.naver.com/apps)
     NAVER_SEARCH_CLIENT_ID = (os.environ.get("NAVER_SEARCH_CLIENT_ID") or "").strip()
     NAVER_SEARCH_CLIENT_SECRET = (os.environ.get("NAVER_SEARCH_CLIENT_SECRET") or "").strip()
+    # App-side daily threshold for Naver search calls. Naver allows 5,000 a day per
+    # Client ID from 2027-01-25 (https://developers.naver.com/notice/article/36314).
+    NAVER_SEARCH_DAILY_LIMIT = _positive_int_env("NAVER_SEARCH_DAILY_LIMIT", 5000)
 
     NAVER_CAFE_COOKIE = os.environ.get("NAVER_CAFE_COOKIE", "")
     NAVER_CAFE_PROXY_URL = os.environ.get("NAVER_CAFE_PROXY_URL", "")
