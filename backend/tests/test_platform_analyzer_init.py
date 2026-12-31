@@ -136,6 +136,16 @@ class TestPlatformAnalyzerRateLimiting:
         analyzer._incr_naver_api_count()
         assert analyzer._get_naver_api_count() == 2
 
+    def test_youtube_search_uses_its_own_bucket(self):
+        """search.list counts 1 in youtube_search; other endpoints count 1 in youtube."""
+        analyzer = self._make_analyzer()
+        analyzer._session = MagicMock()
+        base = "https://www.googleapis.com/youtube/v3"
+        for path in ("search", "videos", "channels", "commentThreads"):
+            analyzer._youtube_api_get(f"{base}/{path}", params={})
+        assert analyzer._rate_get("youtube_search") == 1
+        assert analyzer._rate_get("youtube") == 3
+
     def test_rate_get_with_redis(self):
         """_rate_get uses Redis when available (lines 403-407)."""
         analyzer = self._make_analyzer()

@@ -5,6 +5,7 @@ Covers:
 - get_kst_now: returns a timezone-aware KST datetime
 - _import_local_storage: path resolution with fallback ordering
 - CHANNEL_ID_OVERRIDE lookup in get_channel_id_from_handle
+- Reuse of channel IDs found by search in earlier runs
 - LOCAL_MODE=true vs false branch behaviour (AWS clients)
 - execute_with_retry: quota exceeded, commentsDisabled, 400, 404, 429,
   generic retry, unexpected errors
@@ -192,6 +193,96 @@ class TestChannelIdOverride(unittest.TestCase):
         self.assertIsNone(result)
 
 
+class TestSavedChannelId(unittest.TestCase):
+    """IDs found by search are stored, so later runs do not spend the 100/day search bucket."""
+
+    def setUp(self):
+        self.store = {}
+        self.ttls = []
+
+        def save(api_name, params, data, ttl=None):
+            self.store[(api_name, json.dumps(params, sort_keys=True))] = data
+            self.ttls.append(ttl)
+
+        def load(api_name, params):
+            return self.store.get((api_name, json.dumps(params, sort_keys=True)))
+
+        for name, value in {
+            "get_from_cache": load,
+            "save_to_cache": save,
+            "CHANNEL_KOREAN_NAMES": {"@Someone": "아무개"},
+            "CHANNEL_SEARCH_KEYWORDS": {"@Someone": ["아무개 vtuber"]},
+            "BLOCKED_CHANNEL_IDS": set(),
+        }.items():
+            patcher = patch.object(crawler, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        sleeper = patch.object(crawler.time, "sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    @staticmethod
+    def _youtube(found="UCfound", title="아무개 채널", by_handle=None):
+        youtube = MagicMock()
+        youtube.channels.return_value.list.return_value.execute.return_value = {
+            "items": [{"id": by_handle}] if by_handle else []
+        }
+        youtube.search.return_value.list.return_value.execute.return_value = {
+            "items": [{"snippet": {"title": title, "channelId": found}}] if found else []
+        }
+        return youtube
+
+    def test_second_run_does_not_search_again(self):
+        self.assertEqual(crawler.get_channel_id_from_handle(self._youtube(), "@Someone"), "UCfound")
+        second = self._youtube(found="UCother")
+        self.assertEqual(crawler.get_channel_id_from_handle(second, "@Someone"), "UCfound")
+        second.search.assert_not_called()
+        self.assertEqual(self.ttls, [7 * 24 * 3600])
+
+    def test_general_search_result_is_saved_after_three_searches(self):
+        first = self._youtube(title="unrelated")
+        self.assertEqual(crawler.get_channel_id_from_handle(first, "@Someone"), "UCfound")
+        self.assertEqual(first.search.call_count, 3)
+        second = self._youtube()
+        self.assertEqual(crawler.get_channel_id_from_handle(second, "https://youtube.com/@Someone?si=x"), "UCfound")
+        second.search.assert_not_called()
+
+    def test_exact_handle_lookup_wins_over_saved_id(self):
+        crawler.get_channel_id_from_handle(self._youtube(), "@Someone")
+        self.assertEqual(
+            crawler.get_channel_id_from_handle(self._youtube(by_handle="UCexact"), "@Someone"), "UCexact"
+        )
+
+    def test_not_found_is_not_saved(self):
+        self.assertIsNone(crawler.get_channel_id_from_handle(self._youtube(found=None), "@Someone"))
+        self.assertEqual(self.store, {})
+
+    def test_saved_id_blocked_later_is_ignored(self):
+        crawler.get_channel_id_from_handle(self._youtube(), "@Someone")
+        with patch.object(crawler, "BLOCKED_CHANNEL_IDS", {"UCfound"}):
+            self.assertEqual(
+                crawler.get_channel_id_from_handle(self._youtube(found="UCnew"), "@Someone"), "UCnew"
+            )
+
+    def test_blocked_id_found_again_is_neither_returned_nor_saved(self):
+        crawler.get_channel_id_from_handle(self._youtube(), "@Someone")
+        self.ttls.clear()
+        with patch.object(crawler, "BLOCKED_CHANNEL_IDS", {"UCfound"}):
+            self.assertIsNone(crawler.get_channel_id_from_handle(self._youtube(), "@Someone"))
+        self.assertEqual(self.ttls, [])
+
+    def test_unexpected_saved_value_falls_back_to_search(self):
+        for bad in ({"id": 1}, True, ["UCx"], ""):
+            with self.subTest(bad=bad), patch.object(crawler, "get_from_cache", return_value=bad):
+                self.assertEqual(crawler.get_channel_id_from_handle(self._youtube(), "@Someone"), "UCfound")
+
+    def test_changed_search_config_searches_again(self):
+        crawler.get_channel_id_from_handle(self._youtube(), "@Someone")
+        with patch.object(crawler, "CHANNEL_KOREAN_NAMES", {"@Someone": "새이름"}):
+            youtube = self._youtube(found="UCnew", title="새이름")
+            self.assertEqual(crawler.get_channel_id_from_handle(youtube, "@Someone"), "UCnew")
+
+
 # ---------------------------------------------------------------------------
 # LOCAL_MODE environment variable branching
 # ---------------------------------------------------------------------------
@@ -218,8 +309,8 @@ class TestLocalModeBranching(unittest.TestCase):
 class TestExecuteWithRetry(unittest.TestCase):
     """execute_with_retry handles HTTP errors correctly without real sleeps."""
 
-    def _call(self, fn, max_retries=0):
-        return crawler.execute_with_retry(fn, max_retries=max_retries, backoff_base=0)
+    def _call(self, fn, max_retries=0, api_name=None):
+        return crawler.execute_with_retry(fn, max_retries=max_retries, backoff_base=0, api_name=api_name)
 
     @patch("time.sleep")
     def test_returns_result_on_success(self, mock_sleep):
@@ -237,6 +328,15 @@ class TestExecuteWithRetry(unittest.TestCase):
         err = _make_http_error(403, "commentsDisabled")
         result = self._call(lambda: (_ for _ in ()).throw(err))
         self.assertIsNone(result)
+
+    @patch("time.sleep")
+    def test_named_call_is_recorded_once_on_success(self, mock_sleep):
+        with patch.object(crawler._yt_api, "record_api_call") as record:
+            self._call(lambda: {"items": []}, api_name="search")
+            record.assert_called_once_with("search")
+            record.reset_mock()
+            self._call(lambda: {"items": []})
+            record.assert_not_called()
 
     @patch("time.sleep")
     def test_quota_exceeded_raises_after_all_retries(self, mock_sleep):

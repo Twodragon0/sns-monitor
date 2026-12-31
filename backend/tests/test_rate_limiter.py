@@ -80,18 +80,38 @@ class TestWindow:
         """Slot value should be minute // 10 (0-5)."""
         fake_now = datetime(2024, 6, 15, 14, 37, tzinfo=KST)  # minute=37 → slot=3
         with patch("app.services.rate_limiter.datetime") as mock_dt:
-            mock_dt.now.return_value = fake_now
-            mock_dt.strftime = datetime.strftime
+            mock_dt.now.side_effect = fake_now.astimezone
             win = svc.window("reddit")
         assert win == "2024-06-15T14:3"
 
-    def test_daily_window_matches_kst_date(self, svc):
-        fake_now = datetime(2024, 6, 15, 23, 0, tzinfo=KST)
+    @pytest.mark.parametrize(
+        "service, utc, expected",
+        [
+            ("naver_search", "2026-07-01T14:59", "2026-07-01"),
+            ("naver_search", "2026-07-01T15:00", "2026-07-02"),
+            # Pacific midnight is 07:00 UTC in summer and 08:00 UTC in winter.
+            ("youtube", "2026-07-01T06:59", "2026-06-30"),
+            ("youtube", "2026-07-01T07:00", "2026-07-01"),
+            ("youtube_search", "2026-12-31T07:59", "2026-12-30"),
+            ("youtube_search", "2026-12-31T08:00", "2026-12-31"),
+            # Clocks go forward on 2026-03-08 (23-hour day) and back on 2026-11-01 (25-hour day).
+            ("youtube", "2026-03-08T07:59", "2026-03-07"),
+            ("youtube", "2026-03-08T08:00", "2026-03-08"),
+            ("youtube", "2026-03-09T06:59", "2026-03-08"),
+            ("youtube", "2026-03-09T07:00", "2026-03-09"),
+            ("youtube", "2026-11-01T06:59", "2026-10-31"),
+            ("youtube", "2026-11-01T07:00", "2026-11-01"),
+            ("youtube", "2026-11-02T07:59", "2026-11-01"),
+            ("youtube", "2026-11-02T08:00", "2026-11-02"),
+        ],
+    )
+    def test_daily_window_changes_at_the_provider_midnight(self, svc, service, utc, expected):
+        instant = datetime.fromisoformat(utc).replace(tzinfo=timezone.utc)
         with patch("app.services.rate_limiter.datetime") as mock_dt:
-            mock_dt.now.return_value = fake_now
-            mock_dt.strftime = datetime.strftime
-            win = svc.window("youtube")
-        assert win == "2024-06-15"
+            mock_dt.now.side_effect = instant.astimezone
+            assert svc.window(service) == expected
+            usage = svc.get_usage(naver_configured=True, youtube_configured=True, reddit_configured=True)
+        assert usage[service]["date"] == expected
 
     def test_unknown_service_returns_daily_window(self, svc):
         """Unknown services fall back to daily (daily is the default)."""
@@ -362,13 +382,13 @@ class TestCheck:
 # ---------------------------------------------------------------------------
 
 class TestGetUsage:
-    def test_get_usage_returns_all_three_services(self, svc):
+    def test_get_usage_returns_all_services(self, svc):
         usage = svc.get_usage(
             naver_configured=True,
             youtube_configured=True,
             reddit_configured=True,
         )
-        assert set(usage.keys()) == {"naver_search", "youtube", "reddit"}
+        assert set(usage.keys()) == {"naver_search", "youtube", "youtube_search", "reddit"}
 
     def test_get_usage_configured_flag_naver(self, svc):
         usage = svc.get_usage(
@@ -455,13 +475,36 @@ class TestGetUsage:
         )
         assert usage["reddit"]["window"] == "10분"
 
-    def test_get_usage_date_field_is_today(self, svc):
-        today = datetime.now(KST).strftime("%Y-%m-%d")
-        usage = svc.get_usage(
-            naver_configured=True, youtube_configured=True, reddit_configured=True
-        )
-        for svc_name in ("naver_search", "youtube", "reddit"):
-            assert usage[svc_name]["date"] == today
+    def test_get_usage_date_field_is_each_service_day(self, svc):
+        instant = datetime(2026, 12, 31, 2, 0, tzinfo=timezone.utc)
+        with patch("app.services.rate_limiter.datetime") as mock_dt:
+            mock_dt.now.side_effect = instant.astimezone
+            usage = svc.get_usage(naver_configured=True, youtube_configured=True, reddit_configured=True)
+        assert {name: row["date"] for name, row in usage.items()} == {
+            "naver_search": "2026-12-31",
+            "youtube": "2026-12-30",
+            "youtube_search": "2026-12-30",
+            "reddit": "2026-12-31",
+        }
+
+    def test_get_usage_count_and_date_agree_at_midnight(self, svc):
+        before = datetime(2026, 7, 1, 6, 59, tzinfo=timezone.utc)
+        after = datetime(2026, 7, 1, 7, 0, tzinfo=timezone.utc)
+        pacific_reads = []
+
+        def clock(tz):
+            """Pacific midnight passes right after the first Pacific read."""
+            if tz is KST:
+                return before.astimezone(tz)
+            pacific_reads.append(tz)
+            return (before if len(pacific_reads) == 1 else after).astimezone(tz)
+
+        with patch("app.services.rate_limiter.datetime") as mock_dt:
+            mock_dt.now.side_effect = before.astimezone
+            svc.increment("youtube")
+            mock_dt.now.side_effect = clock
+            usage = svc.get_usage(naver_configured=True, youtube_configured=True, reddit_configured=True)
+        assert (usage["youtube"]["used_today"], usage["youtube"]["date"]) == (1, "2026-06-30")
 
     def test_get_usage_required_fields_present(self, svc):
         required = {"configured", "daily_limit", "used_today", "remaining", "window", "date", "storage"}
@@ -536,6 +579,7 @@ class TestEdgeCases:
 
     def test_youtube_api_limit_is_10000(self):
         assert RateLimiterService._API_LIMITS["youtube"]["limit"] == 10000
+        assert RateLimiterService._API_LIMITS["youtube_search"]["limit"] == 100
 
     def test_naver_api_limit_is_25000(self):
         assert RateLimiterService._API_LIMITS["naver_search"]["limit"] == 25000
