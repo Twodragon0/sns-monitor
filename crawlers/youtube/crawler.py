@@ -6,6 +6,7 @@ YouTube Data API v3를 사용하여 특정 키워드의 영상 및 댓글 수집
 import json
 import logging
 import os
+import re
 import sys
 import boto3
 import time
@@ -466,71 +467,49 @@ def get_channel_id_from_handle(youtube, channel_handle):
         logger.error("Error getting channel ID for %s: %s", channel_handle, e)
         return None
 
+def _normalize_name(text):
+    """이름 비교용: 대소문자, 공백, 기호를 무시 (@example-creator-1 == Example Creator 1)"""
+    return re.sub(r'[\W_]+', '', text).casefold()
+
+def _title_matches(title, name):
+    """제목에 정규화한 이름이 들어 있는지. 글자 사이 공백과 기호는 무시하고, creator7은 creator70과 맞지 않는다."""
+    before = r'(?<!\d)' if name[0].isdigit() else ''
+    after = r'(?!\d)' if name[-1].isdigit() else ''
+    pattern = r'[\W_]*'.join(map(re.escape, name))
+    return re.search(before + pattern + after, title.casefold()) is not None
+
 def _search_channel_id(youtube, original_handle, handle, korean_name, additional_keywords):
-    """검색 API로 채널 ID 찾기 (호출마다 하루 100회 검색 한도를 사용)"""
-    # 1) 한국어 이름으로 검색 시도 (VTuber 채널용)
-    if korean_name:
-        def search_korean_name_api_call():
+    """
+    검색 API로 채널 ID 찾기 (호출마다 하루 100회 검색 한도를 사용)
+
+    한국어 이름, 추가 키워드, 핸들 순으로 검색하고, 제목에 핸들이나 한국어 이름이 든 채널만 사용한다.
+    제목이 다른 채널은 channel_config.json의 channel_id_override에 등록해야 한다.
+    """
+    names = [n for n in (_normalize_name(handle), _normalize_name(korean_name or '')) if n]
+    queries = [q for q in (korean_name, *additional_keywords, handle) if q]
+    for query in dict.fromkeys(queries):
+        def search_channel_api_call(query=query):
             return youtube.search().list(
-            q=korean_name,
-            part='snippet',
-            type='channel',
-            maxResults=5
-        ).execute()
+                q=query,
+                part='snippet',
+                type='channel',
+                maxResults=5
+            ).execute()
 
-        search_response = execute_with_retry(search_korean_name_api_call, api_name='search')
-        if search_response and search_response.get('items'):
-            # 한국어 이름이 포함된 채널 찾기
-            for item in search_response['items']:
-                title = item['snippet']['title']
-                if korean_name in title or handle.lower() in title.lower():
-                    channel_id = item['snippet']['channelId']
-                    if channel_id in BLOCKED_CHANNEL_IDS:
-                        continue
-                    logger.info("Found channel ID via Korean name search for %s: %s (%s)", original_handle, channel_id, title)
-                    return channel_id
+        search_response = execute_with_retry(search_channel_api_call, api_name='search')
+        matches = [
+            item['snippet'] for item in (search_response or {}).get('items', [])
+            if any(_title_matches(item['snippet']['title'], name) for name in names)
+        ]
+        # 제목이 이름과 똑같은 채널을 팬 채널 등보다 먼저 사용
+        matches.sort(key=lambda snippet: _normalize_name(snippet['title']) not in names)
+        for snippet in matches:
+            channel_id = snippet.get('channelId')
+            if channel_id and channel_id not in BLOCKED_CHANNEL_IDS:
+                logger.info("Found channel ID via search '%s' for %s: %s (%s)", query, original_handle, channel_id, snippet['title'])
+                return channel_id
 
-    # 2) 추가 검색 키워드로 검색 시도
-    for search_keyword in additional_keywords:
-        def search_additional_api_call():
-            return youtube.search().list(
-            q=search_keyword,
-            part='snippet',
-            type='channel',
-            maxResults=5
-        ).execute()
-
-        search_response = execute_with_retry(search_additional_api_call, api_name='search')
-        if search_response and search_response.get('items'):
-            for item in search_response['items']:
-                title = item['snippet']['title'].lower()
-                # 핸들명이나 한국어 이름이 포함된 채널 찾기
-                if handle.lower() in title or (korean_name and korean_name in item['snippet']['title']):
-                    channel_id = item['snippet']['channelId']
-                    if channel_id in BLOCKED_CHANNEL_IDS:
-                        continue
-                    logger.info("Found channel ID via additional keyword '%s' for %s: %s (%s)", search_keyword, original_handle, channel_id, item['snippet']['title'])
-                    return channel_id
-
-    # 3) 영문 핸들로 일반 검색
-    def search_channel_api_call():
-        return youtube.search().list(
-        q=handle,
-        part='snippet',
-        type='channel',
-        maxResults=1
-    ).execute()
-
-    search_response = execute_with_retry(search_channel_api_call, api_name='search')
-    if search_response and search_response.get('items'):
-        channel_id = search_response['items'][0]['snippet']['channelId']
-        # 차단된 채널 ID 확인
-        if channel_id in BLOCKED_CHANNEL_IDS:
-            logger.warning("Blocked channel ID detected for %s: %s - skipping", original_handle, channel_id)
-            return None
-        logger.info("Found channel ID via general search for %s: %s", original_handle, channel_id)
-        return channel_id
-
+    logger.warning("No channel title matches %s; add it to channel_id_override if the title differs", original_handle)
     return None
 
 def get_channel_videos(youtube, channel_id, max_results=10):

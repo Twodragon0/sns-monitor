@@ -239,13 +239,44 @@ class TestSavedChannelId(unittest.TestCase):
         second.search.assert_not_called()
         self.assertEqual(self.ttls, [7 * 24 * 3600])
 
-    def test_general_search_result_is_saved_after_three_searches(self):
-        first = self._youtube(title="unrelated")
-        self.assertEqual(crawler.get_channel_id_from_handle(first, "@Someone"), "UCfound")
-        self.assertEqual(first.search.call_count, 3)
+    def test_unrelated_results_are_neither_used_nor_saved(self):
+        youtube = self._youtube(title="unrelated")
+        self.assertIsNone(crawler.get_channel_id_from_handle(youtube, "@Someone"))
+        self.assertEqual(youtube.search.call_count, 3)
+        self.assertEqual(self.store, {})
+
+    def test_handle_search_picks_matching_title_and_saves_it(self):
+        first = self._youtube()
+        first.search.return_value.list.return_value.execute.return_value = {"items": [
+            {"snippet": {"title": "unrelated"}},  # no channelId
+            {"snippet": {"title": "New Creator 70", "channelId": "UCother"}},
+            {"snippet": {"title": "New Creator 7 fan club", "channelId": "UCfans"}},
+            {"snippet": {"title": "New Creator 7", "channelId": "UCright"}},
+        ]}
+        self.assertEqual(crawler.get_channel_id_from_handle(first, "@new-creator_7"), "UCright")
+        kwargs = first.search.return_value.list.call_args.kwargs
+        self.assertEqual((kwargs["q"], kwargs["maxResults"]), ("new-creator_7", 5))
         second = self._youtube()
-        self.assertEqual(crawler.get_channel_id_from_handle(second, "https://youtube.com/@Someone?si=x"), "UCfound")
+        self.assertEqual(
+            crawler.get_channel_id_from_handle(second, "https://youtube.com/@new-creator_7?si=x"), "UCright"
+        )
         second.search.assert_not_called()
+
+    def test_title_matching(self):
+        for title, name, expected in (
+            ("New Creator 7", "newcreator7", True),
+            ("New Creator 7 | 2026", "newcreator7", True),
+            ("2026 NEW_CREATOR-7", "newcreator7", True),
+            ("New Creator 70", "newcreator7", False),
+            ("17 Creator", "7creator", False),
+            ("【아무개】 공식", "아무개", True),
+            ("unrelated", "newcreator7", False),
+        ):
+            with self.subTest(title=title):
+                self.assertIs(crawler._title_matches(title, name), expected)
+
+    def test_handle_without_letters_matches_nothing(self):
+        self.assertIsNone(crawler.get_channel_id_from_handle(self._youtube(), "@._-"))
 
     def test_exact_handle_lookup_wins_over_saved_id(self):
         crawler.get_channel_id_from_handle(self._youtube(), "@Someone")
