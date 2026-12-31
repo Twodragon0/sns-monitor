@@ -135,6 +135,9 @@ _KEYWORD_FILTERS = _channel_config.get('keyword_filters', {})
 
 # 검색으로 찾은 채널 ID 보관 기간 (검색은 하루 100회뿐이므로 실행마다 다시 찾지 않음)
 CHANNEL_ID_CACHE_TTL = 7 * 24 * 3600
+# 검색해도 못 찾은 채널을 다시 검색하지 않는 기간
+CHANNEL_NOT_FOUND = 'not-found'
+CHANNEL_NOT_FOUND_TTL = 24 * 3600
 
 # API Rate Limiting 설정
 API_REQUEST_DELAY = float(os.environ.get('API_REQUEST_DELAY', '0.5'))  # 기본 0.5초 딜레이
@@ -453,14 +456,19 @@ def get_channel_id_from_handle(youtube, channel_handle):
             'keywords': additional_keywords,
         }
         saved_id = get_from_cache('search', cache_params)
+        if saved_id == CHANNEL_NOT_FOUND:
+            logger.info("Skipping search for %s: not found within the last day", original_handle)
+            return None
         if isinstance(saved_id, str) and saved_id and saved_id not in BLOCKED_CHANNEL_IDS:
             logger.info("Using saved channel ID for %s: %s", original_handle, saved_id)
             return saved_id
 
-        # 4. 검색으로 찾고, 찾은 ID는 저장
+        # 4. 검색으로 찾고 결과를 저장 (핸들 조회나 검색이 응답하지 않았으면 못 찾음으로 저장하지 않음)
         channel_id = _search_channel_id(youtube, original_handle, handle, korean_name, additional_keywords)
         if channel_id:
             save_to_cache('search', cache_params, channel_id, ttl=CHANNEL_ID_CACHE_TTL)
+        elif channels_response is not None:
+            save_to_cache('search', cache_params, CHANNEL_NOT_FOUND, ttl=CHANNEL_NOT_FOUND_TTL)
         return channel_id
     except Exception as e:
         logger.error("Error getting channel ID for %s: %s", channel_handle, e)
@@ -483,7 +491,9 @@ def _search_channel_id(youtube, original_handle, handle, korean_name, additional
 
     한국어 이름, 추가 키워드, 핸들 순으로 검색하고, 제목에 핸들이나 한국어 이름이 든 채널만 사용한다.
     제목이 다른 채널은 channel_config.json의 channel_id_override에 등록해야 한다.
+    모든 검색이 응답했는데 없으면 None을 반환하고, 응답이 없는 검색이 있었으면 예외를 낸다.
     """
+    unanswered = False
     names = [n for n in (_normalize_name(handle), _normalize_name(korean_name or '')) if n]
     queries = [q for q in (korean_name, *additional_keywords, handle) if q]
     for query in dict.fromkeys(queries):
@@ -496,8 +506,11 @@ def _search_channel_id(youtube, original_handle, handle, korean_name, additional
             ).execute()
 
         search_response = execute_with_retry(search_channel_api_call, api_name='search')
+        if search_response is None:
+            unanswered = True
+            continue
         matches = [
-            item['snippet'] for item in (search_response or {}).get('items', [])
+            item['snippet'] for item in search_response.get('items', [])
             if any(_title_matches(item['snippet']['title'], name) for name in names)
         ]
         # 제목이 이름과 똑같은 채널을 팬 채널 등보다 먼저 사용
@@ -508,6 +521,8 @@ def _search_channel_id(youtube, original_handle, handle, korean_name, additional
                 logger.info("Found channel ID via search '%s' for %s: %s (%s)", query, original_handle, channel_id, snippet['title'])
                 return channel_id
 
+    if unanswered:
+        raise RuntimeError("a channel search got no answer")
     logger.warning("No channel title matches %s; add it to channel_id_override if the title differs", original_handle)
     return None
 
