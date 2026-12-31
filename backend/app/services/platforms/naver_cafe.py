@@ -637,7 +637,7 @@ class NaverCafeMixin(NaverCafeCommentMixin):
             data = resp.json()
             items = data.get("items", [])
             if not items:
-                return []
+                return None  # None = fallback to client-side
 
             # Filter to this specific cafe by matching club_id in link or cafename
             cafe_name_lower = (cafe_name or "").lower()

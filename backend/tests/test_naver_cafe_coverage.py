@@ -458,7 +458,7 @@ class TestNaverSearchCafeArticles:
         result = analyzer._naver_search_cafe_articles("query", "cafe", "123")
         assert result is None
 
-    def test_empty_items_returns_empty_list(self, analyzer):
+    def test_empty_items_returns_none_for_fallback(self, analyzer):
         analyzer._naver_search_client_id = "id"
         analyzer._naver_search_client_secret = "secret"
         analyzer._get_naver_api_count = MagicMock(return_value=0)
@@ -466,7 +466,25 @@ class TestNaverSearchCafeArticles:
         resp = _make_resp(ok=True, json_data={"items": []})
         analyzer._session.get = MagicMock(return_value=resp)
         result = analyzer._naver_search_cafe_articles("query", "cafe", "123")
-        assert result == []
+        assert result is None
+
+    def test_empty_items_keeps_matching_fetched_posts(self, analyzer):
+        html = """<html><head><title>Cafe</title></head><body>
+        <div id="cafe_content">
+            <a href="/ArticleRead.nhn?clubid=12399&articleid=1">Python tips</a>
+            <a href="/ArticleRead.nhn?clubid=12399&articleid=2">Java guide</a>
+        </div>
+        </body></html>"""
+        analyzer._naver_get = MagicMock(return_value=_make_resp(text=html))
+        analyzer._fetch_naver_cafe_post_comments = MagicMock(return_value=[])
+        analyzer._naver_search_client_id = "id"
+        analyzer._naver_search_client_secret = "secret"
+        analyzer._session.get = MagicMock(return_value=_make_resp(ok=True, json_data={"items": []}))
+        result = analyzer._analyze_naver_cafe(
+            "https://cafe.naver.com/f-e/cafes/12399/menus/0?q=Python"
+        )
+        analyzer._session.get.assert_called_once()
+        assert [p["text"] for p in result["posts"]] == ["Python tips"]
 
     def test_filters_by_club_id_in_link(self, analyzer):
         analyzer._naver_search_client_id = "id"
