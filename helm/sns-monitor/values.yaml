@@ -207,12 +207,6 @@ crawlers:
   twitter:
     enabled: false
 
-  # JSON 업데이트 크론잡 - YouTube 크롤러 완료 후 실행 (크롤러가 약 10-20분 소요되므로 30분 후 실행)
-  # Update comment data for all group members
-  jsonUpdate:
-    enabled: true
-    schedule: "40 */2 * * *"  # 매 2시간 40분 (YouTube 크롤러 완료 후 약 30분 뒤)
-
 # ============================================
 # Redis (Port: 6379) - Standalone deployment
 # ============================================

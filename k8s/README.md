@@ -15,11 +15,9 @@ k8s/
 ├── deployments/
 │   ├── api-backend.yaml       # API 백엔드 (2 replicas)
 │   ├── frontend.yaml          # React 프론트엔드 (2 replicas)
-│   ├── youtube-crawler.yaml   # YouTube 크롤러
 │   ├── dynamodb.yaml          # DynamoDB Local
 │   ├── redis.yaml             # Redis 캐시
 │   └── auth-service.yaml      # 인증 서비스
-├── cronjob-youtube-crawler.yaml  # 크롤러 스케줄링 (CronJob)
 ├── pvc/
 │   └── local-data-pvc-fixed.yaml  # 영구 볼륨 클레임 (수정된 버전)
 ├── network-policy/
@@ -87,12 +85,13 @@ kubectl apply -f k8s/deployments/auth-service.yaml
 
 ### 6. 크롤러 배포
 
-```bash
-# YouTube Crawler (Deployment)
-kubectl apply -f k8s/deployments/youtube-crawler.yaml
+이 디렉토리에는 크롤러 매니페스트가 없습니다. YouTube와 DCInside 크롤러 CronJob은 [Helm Chart](../helm/sns-monitor/)에 있습니다.
 
-# YouTube Crawler (CronJob - 권장)
-kubectl apply -f k8s/deployments/cronjob-youtube-crawler.yaml
+이전 버전의 매니페스트로 YouTube 크롤러를 배포했다면 리소스가 클러스터에 남아 있습니다. 아래 명령으로 지우세요.
+
+```bash
+kubectl delete deployment/youtube-crawler service/youtube-crawler cronjob/youtube-crawler-schedule \
+  -n sns-monitor --ignore-not-found
 ```
 
 ### 7. Ingress 설정
@@ -134,21 +133,7 @@ kubectl apply -f k8s/network-policy/api-backend-policy.yaml
 
 ### 크롤러 스케줄링
 
-#### 옵션 1: CronJob (권장)
-```bash
-kubectl apply -f k8s/deployments/cronjob-youtube-crawler.yaml
-```
-
-**장점**:
-- Kubernetes 네이티브 스케줄링
-- 로그 추적 용이
-- 실패 시 자동 재시도
-
-#### 옵션 2: Deployment + 외부 스케줄러
-```bash
-kubectl apply -f k8s/deployments/youtube-crawler.yaml
-# 외부 Cron 또는 스케줄러가 HTTP 호출
-```
+크롤러 CronJob과 실행 주기는 Helm 차트의 `values.yaml`에서 `crawlers.<이름>.schedule`로 설정합니다.
 
 ## 📊 모니터링
 
@@ -163,7 +148,7 @@ kubectl logs -f deployment/api-backend -n sns-monitor
 
 # CronJob 실행 이력 확인
 kubectl get jobs -n sns-monitor
-kubectl logs job/youtube-crawler-schedule-<timestamp> -n sns-monitor
+kubectl logs job/<job-name> -n sns-monitor
 ```
 
 ### 리소스 사용량 확인
@@ -227,10 +212,11 @@ kubectl apply -f k8s/network-policy/api-backend-policy.yaml
 **해결**:
 ```bash
 # CronJob 상태 확인
-kubectl describe cronjob youtube-crawler-schedule -n sns-monitor
+kubectl get cronjobs -n sns-monitor
+kubectl describe cronjob <cronjob-name> -n sns-monitor
 
 # 수동 실행 테스트
-kubectl create job --from=cronjob/youtube-crawler-schedule manual-test -n sns-monitor
+kubectl create job --from=cronjob/<cronjob-name> manual-test -n sns-monitor
 ```
 
 ### 데이터 동기화 문제
