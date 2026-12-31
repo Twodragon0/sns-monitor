@@ -48,23 +48,13 @@ class YouTubeMixin:
         else:
             raise ValueError("Could not extract video ID or channel handle from URL")
 
-    # YouTube Data API v3 quota costs per endpoint
-    _YT_QUOTA_COSTS = {
-        "/search": 100,
-        "/commentThreads": 1,
-        "/videos": 1,
-        "/channels": 1,
-    }
-
     def _youtube_api_get(self, url, **kwargs):
-        """YouTube API GET with weighted quota tracking."""
-        cost = 1
-        for endpoint, c in self._YT_QUOTA_COSTS.items():
-            if endpoint in url:
-                cost = c
-                break
-        for _ in range(cost):
-            self._rate_incr("youtube")
+        """YouTube API GET with quota tracking.
+
+        Every endpoint used here costs 1. search.list counts against its own daily bucket.
+        https://developers.google.com/youtube/v3/determine_quota_cost
+        """
+        self._rate_incr("youtube_search" if url.endswith("/search") else "youtube")
         return self._session.get(url, **kwargs)
 
     def _analyze_youtube_video(self, video_id, api_key):

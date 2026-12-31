@@ -24,6 +24,8 @@ class RateLimiterService:
     _API_LIMITS = {
         "naver_search": {"limit": 25000, "window": "daily", "ttl": 90000},
         "youtube": {"limit": 10000, "window": "daily", "ttl": 90000},
+        # search.list has its own bucket: 100 calls a day, not counted in the 10,000 units.
+        "youtube_search": {"limit": 100, "window": "daily", "ttl": 90000},
         "reddit": {"limit": 600, "window": "10min", "ttl": 660},
     }
 
@@ -118,5 +120,6 @@ class RateLimiterService:
         return {
             "naver_search": _build("naver_search", naver_configured),
             "youtube": _build("youtube", youtube_configured),
+            "youtube_search": _build("youtube_search", youtube_configured),
             "reddit": _build("reddit", reddit_configured),
         }

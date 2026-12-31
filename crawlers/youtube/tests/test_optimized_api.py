@@ -261,8 +261,8 @@ class TestExecuteWithRetryAndCache(unittest.TestCase):
     @patch("time.sleep")
     def test_logs_quota_warning_when_threshold_exceeded(self, mock_sleep):
         _reset()
-        # Push search quota just past the threshold (default 8000)
-        yt_api.api_stats["search"]["quota"] = 7999
+        # Push the shared quota to just below the threshold (default 8000)
+        yt_api.api_stats["channels"]["quota"] = 7999
 
         mock_api = MagicMock(return_value={"items": []})
         with patch.object(yt_api.logger, "warning") as mock_warn:
@@ -271,6 +271,28 @@ class TestExecuteWithRetryAndCache(unittest.TestCase):
         # Warning was emitted at least once mentioning quota
         warned = any("quota" in str(c).lower() for c in mock_warn.call_args_list)
         self.assertTrue(warned, "Expected a quota warning log")
+
+    @patch("time.sleep")
+    def test_search_and_other_quota_warn_separately(self, mock_sleep):
+        yt_api.api_stats["search"]["quota"] = 78
+        with patch.object(yt_api.logger, "warning") as mock_warn:
+            self._call(MagicMock(return_value={}), api_name="search")
+            mock_warn.assert_not_called()
+            self._call(MagicMock(return_value={}), api_name="search")
+            self.assertEqual(mock_warn.call_args.args[1:4], ("search", 80, 100))
+            mock_warn.reset_mock()
+            self._call(MagicMock(return_value={}), api_name="videos")
+            mock_warn.assert_not_called()
+        self.assertEqual(yt_api.get_quota_used(), (80, 1))
+
+    @patch("time.sleep")
+    def test_invalid_quota_setting_does_not_repeat_a_successful_call(self, mock_sleep):
+        for value in ("", "abc"):
+            for api_name, env in (("search", "YOUTUBE_SEARCH_WARN_THRESHOLD"), ("videos", "YOUTUBE_QUOTA_WARN_THRESHOLD")):
+                with self.subTest(value=value, env=env), patch.dict(os.environ, {env: value}):
+                    api = MagicMock(return_value={"items": []})
+                    self._call(api, api_name=api_name, max_retries=3)
+                    api.assert_called_once()
 
     # --- 403 quota exceeded ---
 
@@ -400,8 +422,8 @@ class TestExecuteWithRetryAndCache(unittest.TestCase):
 class TestQuotaCosts(unittest.TestCase):
     """QUOTA_COSTS dict matches the documented YouTube API v3 values."""
 
-    def test_search_costs_100_quota_units(self):
-        self.assertEqual(yt_api.QUOTA_COSTS["search"], 100)
+    def test_search_costs_1_call_of_its_own_bucket(self):
+        self.assertEqual(yt_api.QUOTA_COSTS["search"], 1)
 
     def test_videos_costs_1_quota_unit(self):
         self.assertEqual(yt_api.QUOTA_COSTS["videos"], 1)

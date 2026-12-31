@@ -154,7 +154,7 @@ def get_youtube_api_key():
         logger.error("Error getting YouTube API key: %s", e)
         raise
 
-def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BACKOFF_BASE):
+def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BACKOFF_BASE, api_name=None):
     """
     YouTube API 호출을 재시도 로직과 함께 실행
     
@@ -162,6 +162,7 @@ def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BAC
         api_call: 실행할 API 호출 함수 (callable)
         max_retries: 최대 재시도 횟수
         backoff_base: 지수 백오프 베이스
+        api_name: 지정하면 성공한 호출을 쿼터 통계에 기록
     
     Returns:
         API 응답 결과
@@ -180,6 +181,8 @@ def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BAC
                 time.sleep(API_REQUEST_DELAY)
             
             result = api_call()
+            if api_name:
+                _yt_api.record_api_call(api_name)
             return result
             
         except HttpError as e:
@@ -297,7 +300,7 @@ def search_videos(youtube, keyword, max_results=10, regions=None, channel_id_fil
                         params['channelId'] = channel_id_filter
                     return youtube.search().list(**params).execute()
                 
-                search_response = execute_with_retry(search_api_call)
+                search_response = execute_with_retry(search_api_call, api_name='search')
                 if not search_response:
                     continue
                 
@@ -430,7 +433,7 @@ def get_channel_id_from_handle(youtube, channel_handle):
             forHandle=handle
         ).execute()
 
-        channels_response = execute_with_retry(get_channel_by_handle_api_call)
+        channels_response = execute_with_retry(get_channel_by_handle_api_call, api_name='channels')
         if channels_response and channels_response.get('items'):
             channel_id = channels_response['items'][0]['id']
             logger.info("Found channel ID via forHandle for %s: %s", original_handle, channel_id)
@@ -447,7 +450,7 @@ def get_channel_id_from_handle(youtube, channel_handle):
                 maxResults=5
             ).execute()
 
-            search_response = execute_with_retry(search_korean_name_api_call)
+            search_response = execute_with_retry(search_korean_name_api_call, api_name='search')
             if search_response and search_response.get('items'):
                 # 한국어 이름이 포함된 채널 찾기
                 for item in search_response['items']:
@@ -468,7 +471,7 @@ def get_channel_id_from_handle(youtube, channel_handle):
                 maxResults=5
             ).execute()
 
-            search_response = execute_with_retry(search_additional_api_call)
+            search_response = execute_with_retry(search_additional_api_call, api_name='search')
             if search_response and search_response.get('items'):
                 for item in search_response['items']:
                     title = item['snippet']['title'].lower()
@@ -487,7 +490,7 @@ def get_channel_id_from_handle(youtube, channel_handle):
             maxResults=1
         ).execute()
 
-        search_response = execute_with_retry(search_channel_api_call)
+        search_response = execute_with_retry(search_channel_api_call, api_name='search')
         if search_response and search_response.get('items'):
             channel_id = search_response['items'][0]['snippet']['channelId']
             # 차단된 채널 ID 확인
@@ -512,7 +515,7 @@ def get_channel_videos(youtube, channel_id, max_results=10):
             id=channel_id
         ).execute()
 
-        channel_response = execute_with_retry(get_channel_details_api_call)
+        channel_response = execute_with_retry(get_channel_details_api_call, api_name='channels')
         if not channel_response or not channel_response.get('items'):
             logger.warning("Channel not found: %s", channel_id)
             return []
@@ -538,7 +541,7 @@ def get_channel_videos(youtube, channel_id, max_results=10):
             def execute_playlist_request():
                 return request.execute()
             
-            response = execute_with_retry(execute_playlist_request)
+            response = execute_with_retry(execute_playlist_request, api_name='playlistItems')
             if not response:
                 break
             
@@ -715,7 +718,7 @@ def get_video_comments(youtube, video_id, max_results=100, analyze_vtubers=False
             def execute_comment_request():
                 return request.execute()
             
-            response = execute_with_retry(execute_comment_request)
+            response = execute_with_retry(execute_comment_request, api_name='commentThreads')
             if not response:
                 break
 
@@ -818,7 +821,7 @@ def analyze_channel(youtube, channel_handle, max_videos=10, max_comments_per_vid
             id=channel_id
         ).execute()
         
-        channel_info = execute_with_retry(get_channel_info_api_call)
+        channel_info = execute_with_retry(get_channel_info_api_call, api_name='channels')
         if not channel_info or not channel_info.get('items'):
             return {'error': 'Channel not found', 'channel_id': channel_id}
         
@@ -1273,18 +1276,17 @@ def lambda_handler(event, context):
         r.get('total_comments', 0) or r.get('comments_collected', 0)
         for r in results
     )
-    total_quota_used = sum(
-        stats['quota'] for stats in _yt_api.api_stats.values()
-    )
+    search_quota_used, other_quota_used = _yt_api.get_quota_used()
     error_count = sum(1 for r in results if 'error' in r)
 
     logger.info(
-        "=== Crawl Summary | duration=%.1fs channels=%d videos=%d comments=%d quota=%d errors=%d ===",
+        "=== Crawl Summary | duration=%.1fs channels=%d videos=%d comments=%d search_quota=%d quota=%d errors=%d ===",
         crawl_duration_sec,
         total_channels_processed,
         total_videos_found,
         total_comments_collected,
-        total_quota_used,
+        search_quota_used,
+        other_quota_used,
         error_count,
     )
     if error_count:

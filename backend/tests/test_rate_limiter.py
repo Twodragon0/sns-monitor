@@ -362,13 +362,13 @@ class TestCheck:
 # ---------------------------------------------------------------------------
 
 class TestGetUsage:
-    def test_get_usage_returns_all_three_services(self, svc):
+    def test_get_usage_returns_all_services(self, svc):
         usage = svc.get_usage(
             naver_configured=True,
             youtube_configured=True,
             reddit_configured=True,
         )
-        assert set(usage.keys()) == {"naver_search", "youtube", "reddit"}
+        assert set(usage.keys()) == {"naver_search", "youtube", "youtube_search", "reddit"}
 
     def test_get_usage_configured_flag_naver(self, svc):
         usage = svc.get_usage(
@@ -536,6 +536,7 @@ class TestEdgeCases:
 
     def test_youtube_api_limit_is_10000(self):
         assert RateLimiterService._API_LIMITS["youtube"]["limit"] == 10000
+        assert RateLimiterService._API_LIMITS["youtube_search"]["limit"] == 100
 
     def test_naver_api_limit_is_25000(self):
         assert RateLimiterService._API_LIMITS["naver_search"]["limit"] == 25000

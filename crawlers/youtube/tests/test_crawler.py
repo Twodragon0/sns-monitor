@@ -218,8 +218,8 @@ class TestLocalModeBranching(unittest.TestCase):
 class TestExecuteWithRetry(unittest.TestCase):
     """execute_with_retry handles HTTP errors correctly without real sleeps."""
 
-    def _call(self, fn, max_retries=0):
-        return crawler.execute_with_retry(fn, max_retries=max_retries, backoff_base=0)
+    def _call(self, fn, max_retries=0, api_name=None):
+        return crawler.execute_with_retry(fn, max_retries=max_retries, backoff_base=0, api_name=api_name)
 
     @patch("time.sleep")
     def test_returns_result_on_success(self, mock_sleep):
@@ -237,6 +237,15 @@ class TestExecuteWithRetry(unittest.TestCase):
         err = _make_http_error(403, "commentsDisabled")
         result = self._call(lambda: (_ for _ in ()).throw(err))
         self.assertIsNone(result)
+
+    @patch("time.sleep")
+    def test_named_call_is_recorded_once_on_success(self, mock_sleep):
+        with patch.object(crawler._yt_api, "record_api_call") as record:
+            self._call(lambda: {"items": []}, api_name="search")
+            record.assert_called_once_with("search")
+            record.reset_mock()
+            self._call(lambda: {"items": []})
+            record.assert_not_called()
 
     @patch("time.sleep")
     def test_quota_exceeded_raises_after_all_retries(self, mock_sleep):
