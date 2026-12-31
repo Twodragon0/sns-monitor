@@ -5,11 +5,13 @@ Extracted from PlatformAnalyzer to separate concerns.
 
 import logging
 import os
+from zoneinfo import ZoneInfo
 from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
 
 KST = timezone(timedelta(hours=9))
+PACIFIC = ZoneInfo("America/Los_Angeles")  # YouTube quotas reset at midnight Pacific Time
 
 
 class RateLimiterService:
@@ -29,6 +31,9 @@ class RateLimiterService:
         "reddit": {"limit": 600, "window": "10min", "ttl": 660},
     }
 
+    # Services whose day does not start at midnight KST.
+    _DAY_TZ = {"youtube": PACIFIC, "youtube_search": PACIFIC}
+
     def __init__(self, redis_client=None):
         self._redis = redis_client
 
@@ -39,15 +44,15 @@ class RateLimiterService:
     def window(self, service: str) -> str:
         """Return the current window key for the given service."""
         cfg = self._API_LIMITS.get(service, {})
+        now = datetime.now(self._DAY_TZ.get(service, KST))
         if cfg.get("window") == "10min":
-            now = datetime.now(KST)
             slot = now.minute // 10
             return f"{now.strftime('%Y-%m-%d')}T{now.hour:02d}:{slot}"
-        return datetime.now(KST).strftime("%Y-%m-%d")
+        return now.strftime("%Y-%m-%d")
 
-    def get(self, service: str) -> int:
-        """Get current call count for a service."""
-        win = self.window(service)
+    def get(self, service: str, win: str | None = None) -> int:
+        """Get the call count for a service in the given window (default: current)."""
+        win = win or self.window(service)
         if self._redis:
             try:
                 val = self._redis.get(
@@ -99,12 +104,12 @@ class RateLimiterService:
 
     def get_usage(self, *, naver_configured: bool, youtube_configured: bool, reddit_configured: bool) -> dict:
         """Return API usage stats for all rate-limited services."""
-        today = datetime.now(KST).strftime("%Y-%m-%d")
         storage = "redis" if self._redis else "memory"
 
         def _build(service: str, configured: bool) -> dict:
             cfg = self._API_LIMITS[service]
-            count = self.get(service)
+            win = self.window(service)  # read once so count and date agree at midnight
+            count = self.get(service, win)
             limit = cfg["limit"]
             window_label = "일일" if cfg["window"] == "daily" else "10분"
             return {
@@ -113,7 +118,7 @@ class RateLimiterService:
                 "used_today": count,
                 "remaining": max(0, limit - count),
                 "window": window_label,
-                "date": today,
+                "date": win[:10],
                 "storage": storage,
             }
 
