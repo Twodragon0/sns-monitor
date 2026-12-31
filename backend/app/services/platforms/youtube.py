@@ -133,7 +133,7 @@ class YouTubeMixin:
         resp = self._youtube_api_get(
             f"{base}/channels",
             params={
-                "part": "snippet,statistics",
+                "part": "snippet,statistics,contentDetails",
                 "forHandle": handle,
                 "key": api_key,
             },
@@ -147,29 +147,37 @@ class YouTubeMixin:
         channel = items[0]
         stats = channel.get("statistics", {})
 
-        # Get recent videos
+        # Get recent videos from the uploads playlist: 1 of 10,000 daily units, while
+        # search.list allows 100 calls a day. The playlist order is not documented and
+        # private or deleted videos stay listed, so filter and sort here.
         videos = []
         try:
             resp = self._youtube_api_get(
-                f"{base}/search",
+                f"{base}/playlistItems",
                 params={
-                    "part": "snippet",
-                    "channelId": channel["id"],
-                    "order": "date",
-                    "maxResults": 10,
-                    "type": "video",
+                    "part": "snippet,contentDetails,status",
+                    "playlistId": channel["contentDetails"]["relatedPlaylists"]["uploads"],
+                    "maxResults": 50,
                     "key": api_key,
                 },
                 timeout=10,
             )
             resp.raise_for_status()
-            for item in resp.json().get("items", []):
+            items = [
+                item
+                for item in resp.json().get("items", [])
+                if item.get("contentDetails", {}).get("videoPublishedAt")
+                and item.get("status", {}).get("privacyStatus") == "public"
+            ]
+            items.sort(key=lambda item: item["contentDetails"]["videoPublishedAt"], reverse=True)
+            for item in items[:10]:
+                snippet = item.get("snippet", {})
                 videos.append(
                     {
-                        "video_id": item["id"].get("videoId", ""),
-                        "title": item["snippet"].get("title", ""),
-                        "published_at": item["snippet"].get("publishedAt", ""),
-                        "thumbnail": item["snippet"]
+                        "video_id": item["contentDetails"].get("videoId", ""),
+                        "title": snippet.get("title", ""),
+                        "published_at": item["contentDetails"]["videoPublishedAt"],
+                        "thumbnail": snippet
                         .get("thumbnails", {})
                         .get("medium", {})
                         .get("url", ""),

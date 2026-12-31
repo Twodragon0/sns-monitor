@@ -172,6 +172,7 @@ class TestYouTubeChannelAnalysis:
                     "description": "Channel description",
                     "thumbnails": {"high": {"url": "https://img.youtube.com/channel_thumb.jpg"}},
                 },
+                "contentDetails": {"relatedPlaylists": {"uploads": "UU_test123"}},
                 "statistics": {
                     "subscriberCount": "50000",
                     "videoCount": "200",
@@ -180,21 +181,22 @@ class TestYouTubeChannelAnalysis:
             }]
         })
 
-    def _search_resp(self, video_ids=None):
-        if video_ids is None:
-            video_ids = ["vid1", "vid2"]
-        items = [
-            {
-                "id": {"videoId": vid},
-                "snippet": {
-                    "title": f"Video {vid}",
-                    "publishedAt": "2024-01-01T00:00:00Z",
-                    "thumbnails": {"medium": {"url": f"https://img.youtube.com/{vid}.jpg"}},
-                },
-            }
-            for vid in video_ids
-        ]
-        return _json_response({"items": items})
+    def _uploads_item(self, vid, published="2024-01-01T00:00:00Z", privacy="public"):
+        details = {"videoId": vid}
+        if published:
+            details["videoPublishedAt"] = published
+        return {
+            "snippet": {
+                "title": f"Video {vid}",
+                "publishedAt": "2020-01-01T00:00:00Z",  # added to the playlist, not published
+                "thumbnails": {"medium": {"url": f"https://img.youtube.com/{vid}.jpg"}},
+            },
+            "contentDetails": details,
+            "status": {"privacyStatus": privacy},
+        }
+
+    def _uploads_resp(self, video_ids):
+        return _json_response({"items": [self._uploads_item(vid) for vid in video_ids]})
 
     def _comment_thread_resp(self, texts=None):
         if texts is None:
@@ -218,10 +220,10 @@ class TestYouTubeChannelAnalysis:
 
     def test_returns_channel_data(self, analyzer):
         channel_resp = self._channel_resp()
-        search_resp = self._search_resp(["vid1"])
+        uploads_resp = self._uploads_resp(["vid1"])
         comment_resp = self._comment_thread_resp(["Hello!"])
         analyzer._session.get = MagicMock(
-            side_effect=[channel_resp, search_resp, comment_resp]
+            side_effect=[channel_resp, uploads_resp, comment_resp]
         )
 
         result = analyzer._analyze_youtube_channel("@TestChannel", "key")
@@ -234,6 +236,39 @@ class TestYouTubeChannelAnalysis:
         assert len(result["recent_videos"]) == 1
         assert result["recent_videos"][0]["video_id"] == "vid1"
 
+    def test_recent_videos_are_the_ten_newest_public_uploads(self, analyzer):
+        days = [3, 12, 1, 7, 9, 2, 11, 5, 10, 4, 8, 6]  # not in date order
+        items = [self._uploads_item(f"d{d}", f"2026-12-{d:02d}T00:00:00Z") for d in days]
+        items += [
+            self._uploads_item("deleted", published=None),
+            self._uploads_item("private", "2026-12-30T00:00:00Z", "private"),
+            self._uploads_item("unlisted", "2026-12-31T00:00:00Z", "unlisted"),
+            {"snippet": {}},  # incomplete items must not drop the others
+            {"contentDetails": {"videoPublishedAt": "2026-12-31T00:00:00Z"}},
+        ]
+        analyzer._session.get = MagicMock(
+            side_effect=[self._channel_resp(), _json_response({"items": items})]
+            + [self._comment_thread_resp([])] * 5
+        )
+
+        result = analyzer._analyze_youtube_channel("@Chan", "key")
+
+        assert [v["video_id"] for v in result["recent_videos"]] == [f"d{d}" for d in range(12, 2, -1)]
+        assert result["recent_videos"][0] == {
+            "video_id": "d12",
+            "title": "Video d12",
+            "published_at": "2026-12-12T00:00:00Z",
+            "thumbnail": "https://img.youtube.com/d12.jpg",
+        }
+        channel_call, uploads_call = analyzer._session.get.call_args_list[:2]
+        assert "contentDetails" in channel_call.kwargs["params"]["part"]
+        assert uploads_call.args[0].endswith("/playlistItems")
+        assert uploads_call.kwargs["params"]["playlistId"] == "UU_test123"
+        assert uploads_call.kwargs["params"]["maxResults"] == 50
+        assert set(uploads_call.kwargs["params"]["part"].split(",")) == {"snippet", "contentDetails", "status"}
+        assert analyzer._rate_get("youtube_search") == 0
+        assert analyzer._rate_get("youtube") == 7
+
     def test_channel_not_found_raises(self, analyzer):
         analyzer._session.get = MagicMock(return_value=_json_response({"items": []}))
         with pytest.raises(ValueError, match="Channel not found"):
@@ -241,14 +276,14 @@ class TestYouTubeChannelAnalysis:
 
     def test_channel_with_multiple_videos_and_comments(self, analyzer):
         channel_resp = self._channel_resp()
-        # 3 videos in search
-        search_resp = self._search_resp(["v1", "v2", "v3"])
+        # 3 uploaded videos
+        uploads_resp = self._uploads_resp(["v1", "v2", "v3"])
         # comment responses for each video
         cmt1 = self._comment_thread_resp(["Good"])
         cmt2 = self._comment_thread_resp(["Bad"])
         cmt3 = self._comment_thread_resp(["OK"])
         analyzer._session.get = MagicMock(
-            side_effect=[channel_resp, search_resp, cmt1, cmt2, cmt3]
+            side_effect=[channel_resp, uploads_resp, cmt1, cmt2, cmt3]
         )
 
         result = analyzer._analyze_youtube_channel("@Chan", "key")
@@ -258,10 +293,10 @@ class TestYouTubeChannelAnalysis:
         assert result["comment_count"] == 3
         assert len(result["comments"]) == 3
 
-    def test_search_failure_returns_empty_videos(self, analyzer):
+    def test_uploads_failure_returns_empty_videos(self, analyzer):
         channel_resp = self._channel_resp()
         analyzer._session.get = MagicMock(
-            side_effect=[channel_resp, Exception("search API down")]
+            side_effect=[channel_resp, Exception("playlistItems API down")]
         )
 
         result = analyzer._analyze_youtube_channel("@Chan", "key")
@@ -272,11 +307,11 @@ class TestYouTubeChannelAnalysis:
 
     def test_comment_fetch_failure_skips_video(self, analyzer):
         channel_resp = self._channel_resp()
-        search_resp = self._search_resp(["v1", "v2"])
+        uploads_resp = self._uploads_resp(["v1", "v2"])
         cmt_ok = self._comment_thread_resp(["Good"])
         # Second video's comment fetch fails
         analyzer._session.get = MagicMock(
-            side_effect=[channel_resp, search_resp, cmt_ok, Exception("comment fail")]
+            side_effect=[channel_resp, uploads_resp, cmt_ok, Exception("comment fail")]
         )
 
         result = analyzer._analyze_youtube_channel("@Chan", "key")
@@ -288,23 +323,29 @@ class TestYouTubeChannelAnalysis:
     def test_video_without_video_id_skipped(self, analyzer):
         """Videos with empty video_id should be skipped in comment fetching."""
         channel_resp = self._channel_resp()
-        # Search returns item with no videoId
-        search_resp = _json_response({
-            "items": [{
-                "id": {},  # no videoId key
-                "snippet": {
-                    "title": "No ID Video",
-                    "publishedAt": "",
-                    "thumbnails": {},
-                },
-            }]
-        })
-        analyzer._session.get = MagicMock(side_effect=[channel_resp, search_resp])
+        item = self._uploads_item("x")
+        del item["contentDetails"]["videoId"]
+        uploads_resp = _json_response({"items": [item]})
+        analyzer._session.get = MagicMock(side_effect=[channel_resp, uploads_resp])
 
         result = analyzer._analyze_youtube_channel("@Chan", "key")
 
         assert result["type"] == "channel"
+        assert len(result["recent_videos"]) == 1
         assert result["comments"] == []
+        assert analyzer._session.get.call_count == 2
+
+    def test_missing_uploads_playlist_keeps_channel_data(self, analyzer):
+        channel = self._channel_resp()
+        del channel.json.return_value["items"][0]["contentDetails"]
+        analyzer._session.get = MagicMock(return_value=channel)
+
+        result = analyzer._analyze_youtube_channel("@Chan", "key")
+
+        assert result["title"] == "Test Channel"
+        assert result["recent_videos"] == []
+        assert result["comments"] == []
+        assert analyzer._session.get.call_count == 1
 
     def test_description_truncated_to_500_chars(self, analyzer):
         long_desc = "B" * 1000
@@ -319,8 +360,8 @@ class TestYouTubeChannelAnalysis:
                 "statistics": {},
             }]
         })
-        search_resp = _json_response({"items": []})
-        analyzer._session.get = MagicMock(side_effect=[channel_resp, search_resp])
+        uploads_resp = _json_response({"items": []})
+        analyzer._session.get = MagicMock(side_effect=[channel_resp, uploads_resp])
 
         result = analyzer._analyze_youtube_channel("@Ch", "key")
 
@@ -335,11 +376,11 @@ class TestYouTubeChannelAnalysis:
     def test_channel_with_more_than_5_videos_limits_comment_fetch(self, analyzer):
         """Comment fetching is limited to first 5 videos."""
         channel_resp = self._channel_resp()
-        search_resp = self._search_resp(["v1", "v2", "v3", "v4", "v5", "v6"])
+        uploads_resp = self._uploads_resp(["v1", "v2", "v3", "v4", "v5", "v6"])
         # Only 5 comment responses expected (videos[:5])
         cmt_responses = [self._comment_thread_resp([f"comment{i}"]) for i in range(5)]
         analyzer._session.get = MagicMock(
-            side_effect=[channel_resp, search_resp] + cmt_responses
+            side_effect=[channel_resp, uploads_resp] + cmt_responses
         )
 
         result = analyzer._analyze_youtube_channel("@BigChannel", "key")
@@ -347,3 +388,5 @@ class TestYouTubeChannelAnalysis:
         assert len(result["recent_videos"]) == 6
         # 5 comments from 5 videos
         assert result["comment_count"] == 5
+        requested = [c.kwargs["params"]["videoId"] for c in analyzer._session.get.call_args_list[2:]]
+        assert requested == ["v1", "v2", "v3", "v4", "v5"]
