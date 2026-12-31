@@ -14,6 +14,7 @@ import time
 import random
 import hashlib
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from googleapiclient.errors import HttpError
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,13 @@ QUOTA_COSTS = {
     'commentThreads': 1,
     'playlistItems': 1
 }
+
+# 하루 사용량은 백엔드(backend/app/services/rate_limiter.py)와 같은 Redis 키에 합산한다.
+# 두 곳이 같은 API 키의 한도를 나눠 쓴다. YouTube 한도는 태평양 시간 자정에 초기화된다.
+DAILY_COUNT_KEY = "sns:{service}:count:{day}"
+DAILY_COUNT_TTL = 90000  # 25시간
+_unsent_usage = {}  # Redis 오류로 더하지 못한 사용량 (날짜가 든 키별). 같은 날 다음 성공 때 함께 더한다.
+PACIFIC = ZoneInfo("America/Los_Angeles")
 
 # 캐시 TTL (초)
 CACHE_TTL = {
@@ -124,12 +132,36 @@ def get_quota_used():
     other = sum(s['quota'] for name, s in api_stats.items() if name != 'search')
     return api_stats['search']['quota'], other
 
+def _add_daily_usage(api_name, cost):
+    """백엔드와 함께 쓰는 하루 사용량에 더하고 합계를 반환. Redis를 쓸 수 없으면 None"""
+    if not REDIS_AVAILABLE:
+        return None
+
+    service = 'youtube_search' if api_name == 'search' else 'youtube'
+    key = DAILY_COUNT_KEY.format(service=service, day=datetime.now(PACIFIC).strftime('%Y-%m-%d'))
+    cost += _unsent_usage.pop(key, 0)
+    try:
+        pipe = redis_client.pipeline()
+        pipe.incrby(key, cost)
+        pipe.expire(key, DAILY_COUNT_TTL)
+        return int(pipe.execute()[0])
+    except Exception as e:
+        _unsent_usage[key] = cost
+        logger.warning("Daily quota count failed, using this run's count: %s", e)
+        return None
+
 def record_api_call(api_name):
-    """성공한 호출을 통계에 더하고, 해당 한도의 경고 기준에 이르면 경고"""
+    """
+    요청을 통계와 하루 사용량에 더하고, 해당 한도의 경고 기준에 이르면 경고
+
+    실패한 요청도 한도를 쓰므로 요청을 보내기 직전에 호출한다.
+    """
+    cost = QUOTA_COSTS.get(api_name, 1)
     api_stats[api_name]['calls'] += 1
-    api_stats[api_name]['quota'] += QUOTA_COSTS.get(api_name, 1)
+    api_stats[api_name]['quota'] += cost
 
     search_used, other_used = get_quota_used()
+    daily_used = _add_daily_usage(api_name, cost)
     if api_name == 'search':
         used = search_used
         limit = _int_env('YOUTUBE_SEARCH_DAILY_LIMIT', 100)
@@ -138,6 +170,8 @@ def record_api_call(api_name):
         used = other_used
         limit = _int_env('YOUTUBE_DAILY_QUOTA_LIMIT', 10000)
         threshold = _int_env('YOUTUBE_QUOTA_WARN_THRESHOLD', 8000)
+    if daily_used is not None:
+        used = daily_used
     if used >= threshold:
         logger.warning(
             "Approaching daily %s quota limit: %d / %d used. Last call: api=%s",
@@ -179,11 +213,11 @@ def execute_with_retry_and_cache(api_call, api_name, params, max_retries=3, back
                 jitter = random.uniform(0, 0.2)
                 time.sleep(base_delay + jitter)
 
+            # 통계 업데이트 (실패해도 한도를 쓰므로 호출 전에 기록)
+            record_api_call(api_name)
+
             # API 호출 실행
             result = api_call()
-
-            # 통계 업데이트
-            record_api_call(api_name)
 
             # 캐시에 저장
             save_to_cache(api_name, params, result)

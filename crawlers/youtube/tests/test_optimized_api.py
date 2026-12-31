@@ -19,7 +19,9 @@ import json
 import os
 import sys
 import importlib
+import importlib.util
 import unittest
+from datetime import datetime
 from unittest.mock import MagicMock, patch, call
 
 # ---------------------------------------------------------------------------
@@ -440,6 +442,114 @@ class TestQuotaCosts(unittest.TestCase):
 
     def test_playlist_items_costs_1_quota_unit(self):
         self.assertEqual(yt_api.QUOTA_COSTS["playlistItems"], 1)
+
+
+class _FakeRedis:
+    """Just enough Redis for the daily counters."""
+
+    def __init__(self):
+        self.data, self.ttl, self._last = {}, {}, []
+
+    def pipeline(self):
+        self._last = []
+        return self
+
+    def incrby(self, key, amount):
+        self.data[key] = self.data.get(key, 0) + amount
+        self._last.append(self.data[key])
+
+    def incr(self, key):
+        self.incrby(key, 1)
+
+    def expire(self, key, ttl):
+        self.ttl[key] = ttl
+        self._last.append(True)
+
+    def execute(self):
+        return self._last
+
+    def get(self, key):
+        return self.data.get(key)
+
+
+def _load_backend_limiter():
+    """The backend's real limiter; the module only needs the standard library."""
+    path = os.path.join(_YOUTUBE_DIR, "..", "..", "backend", "app", "services", "rate_limiter.py")
+    spec = importlib.util.spec_from_file_location("backend_rate_limiter", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.RateLimiterService
+
+
+class TestDailyUsageSharedWithBackend(unittest.TestCase):
+    """The crawler and the backend spend one API key's quota, so they share the daily counters."""
+
+    def setUp(self):
+        _reset()
+        self.redis = _FakeRedis()
+        self.backend = _load_backend_limiter()(self.redis)
+        for name, value in (("REDIS_AVAILABLE", True), ("redis_client", self.redis), ("_unsent_usage", {})):
+            patcher = patch.object(yt_api, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_crawler_calls_appear_in_backend_counts(self):
+        yt_api.record_api_call("search")
+        yt_api.record_api_call("videos")
+        yt_api.record_api_call("channels")
+        self.assertEqual(self.backend.get("youtube_search"), 1)
+        self.assertEqual(self.backend.get("youtube"), 2)
+        limits = self.backend._API_LIMITS
+        self.assertEqual(set(self.redis.ttl.values()), {limits["youtube"]["ttl"]})
+        self.assertEqual(limits["youtube"]["ttl"], limits["youtube_search"]["ttl"])
+
+    def test_warning_counts_backend_and_earlier_runs(self):
+        for _ in range(40):
+            self.backend.increment("youtube_search")
+        for _ in range(39):
+            yt_api.record_api_call("search")
+        yt_api.reset_api_stats()  # next crawler run
+        with patch.object(yt_api.logger, "warning") as warn:
+            yt_api.record_api_call("search")
+        self.assertEqual(warn.call_args.args[1:4], ("search", 80, 100))
+        self.assertEqual(yt_api.get_quota_used(), (1, 0))
+
+    @patch("time.sleep")
+    def test_failed_request_is_counted(self, mock_sleep):
+        with self.assertRaises(HttpError):
+            yt_api.execute_with_retry_and_cache(
+                MagicMock(side_effect=_make_http_error(400, "badRequest")), "search", {"q": "x"}
+            )
+        self.assertEqual(self.backend.get("youtube_search"), 1)
+
+    def test_redis_failure_falls_back_to_this_run(self):
+        with patch.object(self.redis, "pipeline", side_effect=Exception("down")), \
+                patch.object(yt_api.logger, "warning") as warn:
+            yt_api.api_stats["search"]["quota"] = 79
+            yt_api.record_api_call("search")
+        self.assertEqual(warn.call_args.args[1:4], ("search", 80, 100))
+
+    def test_calls_missed_during_redis_failure_are_added_later(self):
+        for _ in range(77):
+            self.backend.increment("youtube_search")
+        with patch.object(self.redis, "pipeline", side_effect=Exception("down")):
+            yt_api.record_api_call("search")
+            yt_api.record_api_call("search")
+        with patch.object(yt_api.logger, "warning") as warn:
+            yt_api.record_api_call("search")
+            self.assertEqual(warn.call_args.args[1:4], ("search", 80, 100))
+            yt_api.record_api_call("search")
+        self.assertEqual(self.backend.get("youtube_search"), 81)
+
+    def test_missed_calls_do_not_move_to_the_next_day(self):
+        with patch.object(yt_api, "datetime") as clock:
+            clock.now.return_value = datetime(2027, 1, 1, 23, 59)
+            with patch.object(self.redis, "pipeline", side_effect=Exception("down")):
+                yt_api.record_api_call("search")
+            clock.now.return_value = datetime(2027, 1, 2, 0, 1)
+            yt_api.record_api_call("search")
+            clock.now.assert_called_with(yt_api.PACIFIC)
+        self.assertEqual(self.redis.data, {"sns:youtube_search:count:2027-01-02": 1})
 
 
 class TestDetectCommentCountry(unittest.TestCase):

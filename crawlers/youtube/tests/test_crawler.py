@@ -361,13 +361,16 @@ class TestExecuteWithRetry(unittest.TestCase):
         self.assertIsNone(result)
 
     @patch("time.sleep")
-    def test_named_call_is_recorded_once_on_success(self, mock_sleep):
+    def test_named_call_is_recorded_per_request(self, mock_sleep):
         with patch.object(crawler._yt_api, "record_api_call") as record:
             self._call(lambda: {"items": []}, api_name="search")
             record.assert_called_once_with("search")
             record.reset_mock()
             self._call(lambda: {"items": []})
             record.assert_not_called()
+            with self.assertRaises(HttpError):
+                self._call(MagicMock(side_effect=_make_http_error(500)), max_retries=1, api_name="search")
+            self.assertEqual(record.call_count, 2)
 
     @patch("time.sleep")
     def test_quota_exceeded_raises_after_all_retries(self, mock_sleep):

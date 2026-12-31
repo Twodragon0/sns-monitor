@@ -74,7 +74,7 @@ For crawler issues, use `crawler-debugger` agent:
 |----------|---------|-------------|
 | `YOUTUBE_API_KEY` | youtube | API key from https://console.cloud.google.com/apis/credentials |
 | `YOUTUBE_SEARCH_DAILY_LIMIT` | youtube | Daily `search.list` calls shown in the quota warning (default: 100) |
-| `YOUTUBE_SEARCH_WARN_THRESHOLD` | youtube | `search.list` calls in one run before a warning is logged (default: 80) |
+| `YOUTUBE_SEARCH_WARN_THRESHOLD` | youtube | `search.list` calls today, counted together with the backend in Redis, before a warning is logged (default: 80). Without Redis only the current run is counted |
 | `NAVER_CAFE_COOKIE` | naver_cafe | Login cookie for member-only content (sensitive) |
 | `LOCAL_DATA_DIR` | all | Data storage path (default: ./local-data) |
 | `LOG_LEVEL` | all | Python logging level (default: INFO) |

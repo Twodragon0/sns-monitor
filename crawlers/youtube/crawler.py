@@ -168,7 +168,7 @@ def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BAC
         api_call: 실행할 API 호출 함수 (callable)
         max_retries: 최대 재시도 횟수
         backoff_base: 지수 백오프 베이스
-        api_name: 지정하면 성공한 호출을 쿼터 통계에 기록
+        api_name: 지정하면 요청마다 (실패 포함) 쿼터 통계에 기록
     
     Returns:
         API 응답 결과
@@ -186,10 +186,9 @@ def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BAC
                 # 첫 요청 전에도 기본 딜레이 적용
                 time.sleep(API_REQUEST_DELAY)
             
-            result = api_call()
             if api_name:
                 _yt_api.record_api_call(api_name)
-            return result
+            return api_call()
             
         except HttpError as e:
             last_exception = e
