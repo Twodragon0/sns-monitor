@@ -172,6 +172,10 @@ class TestCacheWithRedisAvailable(unittest.TestCase):
         # args: (key, ttl, json_string)
         self.assertEqual(args[1], yt_api.CACHE_TTL["commentThreads"])
 
+    def test_save_to_cache_uses_explicit_ttl(self):
+        yt_api.save_to_cache("search", {"channel_id_for": "x"}, "UCx", ttl=604800)
+        self.assertEqual(self._mock_redis.setex.call_args[0][1], 604800)
+
     def test_get_from_cache_returns_none_on_redis_exception(self):
         self._mock_redis.get.side_effect = Exception("redis down")
         result = yt_api.get_from_cache("search", {"q": "x"})

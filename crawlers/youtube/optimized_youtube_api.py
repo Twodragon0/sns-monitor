@@ -95,14 +95,15 @@ def get_from_cache(api_name, params):
         logger.warning("Cache read error: %s", e)
         return None
 
-def save_to_cache(api_name, params, data):
-    """캐시에 데이터 저장"""
+def save_to_cache(api_name, params, data, ttl=None):
+    """캐시에 데이터 저장 (ttl을 생략하면 CACHE_TTL 사용)"""
     if not REDIS_AVAILABLE:
         return
 
     try:
         cache_key = get_cache_key(api_name, params)
-        ttl = CACHE_TTL.get(api_name, 1800)
+        if ttl is None:
+            ttl = CACHE_TTL.get(api_name, 1800)
         redis_client.setex(
             cache_key,
             ttl,
