@@ -126,12 +126,12 @@ docker-compose --profile crawlers up -d
 ## Security Scanning Operations
 
 - Automatic code scanning uses GitHub Code Scanning default setup.
-- `.github/workflows/codeql.yml` is reserved for manual advanced scans only (`workflow_dispatch`).
-- Trigger manual advanced CodeQL only when one of these is true:
+- There is no advanced CodeQL workflow. While default setup is enabled, GitHub rejects advanced-configuration SARIF uploads, so an advanced scan first needs default setup switched off and a workflow added for that run.
+- Run an advanced scan only when one of these is true:
   - repository-level CodeQL query pack/config change needs verification
   - unusual language/extractor issue needs deeper diagnostics than default setup
   - release/security audit requires explicit advanced-scan evidence
-- Do not require manual advanced CodeQL on every PR; use default setup for routine gating.
+- Do not require advanced CodeQL on every PR; use default setup for routine gating.
 
 ## 수집 데이터 분석·요약 (MiroFish)
 

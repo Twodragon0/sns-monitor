@@ -124,8 +124,8 @@ securityContext:
 * **Dependabot**: 자동 의존성 업데이트 및 취약점 알림
 * **Code Scanning (운영 기준)**:
   * 기본 자동 스캔은 GitHub Code Scanning default setup을 사용
-  * `.github/workflows/codeql.yml`은 수동 고급 분석(`workflow_dispatch`) 전용으로 유지
-  * 수동 고급 분석 실행 기준:
+  * 고급 CodeQL 워크플로는 두지 않음. default setup이 켜져 있으면 GitHub가 고급 설정의 SARIF 업로드를 거부하므로, 고급 분석은 default setup을 끄고 그 실행용 워크플로를 추가한 뒤 수행
+  * 고급 분석 실행 기준:
     * CodeQL query/config 변경 검증이 필요한 경우
     * default setup 결과만으로 원인 파악이 어려운 추출/분석 이슈가 있는 경우
     * 릴리스/감사 시 고급 분석 결과 증적이 필요한 경우
