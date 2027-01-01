@@ -611,7 +611,7 @@ class NaverCafeMixin(NaverCafeCommentMixin):
         if not self._naver_search_client_id or not self._naver_search_client_secret:
             return None
 
-        # Rate limit check (25,000 calls/day) — persist to Redis if available
+        # Rate limit check (NAVER_SEARCH_DAILY_LIMIT) — persist to Redis if available
         today = datetime.now(KST).strftime("%Y-%m-%d")
         count = self._get_naver_api_count(today)
         if count >= self._naver_api_daily_limit:
@@ -622,7 +622,8 @@ class NaverCafeMixin(NaverCafeCommentMixin):
             self._incr_naver_api_count(today)
             resp = self._session.get(
                 "https://openapi.naver.com/v1/search/cafearticle.json",
-                params={"query": query, "display": 50, "start": 1, "sort": "date"},
+                # From 2027-01-25 display above 20 is an error and sort=date is gone.
+                params={"query": query, "display": 20, "start": 1},
                 headers={
                     "X-Naver-Client-Id": self._naver_search_client_id,
                     "X-Naver-Client-Secret": self._naver_search_client_secret,
@@ -636,7 +637,7 @@ class NaverCafeMixin(NaverCafeCommentMixin):
             data = resp.json()
             items = data.get("items", [])
             if not items:
-                return []
+                return None  # None = fallback to client-side
 
             # Filter to this specific cafe by matching club_id in link or cafename
             cafe_name_lower = (cafe_name or "").lower()

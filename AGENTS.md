@@ -352,6 +352,7 @@ GET  /api/analysis/reports/<date>
 | `NAVER_CAFE_PROXY_URL` | 선택 | 네이버 카페 프록시 URL |
 | `NAVER_SEARCH_CLIENT_ID` | 선택 | 네이버 Open API Client ID |
 | `NAVER_SEARCH_CLIENT_SECRET` | 선택 | 네이버 Open API Client Secret |
+| `NAVER_SEARCH_DAILY_LIMIT` | 선택 | 네이버 검색 API 일일 호출 상한 (기본: 5000) |
 | `TWITTER_BEARER_TOKEN` | 선택 | Twitter API v2 Bearer Token |
 | `THREADS_ACCESS_TOKEN` | 선택 | Meta Threads API 액세스 토큰 |
 | `REDDIT_CLIENT_ID` | 선택 | Reddit OAuth2 앱 Client ID |

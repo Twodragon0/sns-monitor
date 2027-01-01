@@ -154,6 +154,7 @@ User → Frontend (host :3080)
 | `FLASK_DEBUG` | No | Enable Flask debug mode (default: false) |
 | `NAVER_SEARCH_CLIENT_ID` | No | Naver Open API Client ID for cafe search |
 | `NAVER_SEARCH_CLIENT_SECRET` | No | Naver Open API Client Secret for cafe search |
+| `NAVER_SEARCH_DAILY_LIMIT` | No | App-side daily threshold for Naver search calls (default: 5000) |
 | `NAVER_CAFE_COOKIE` | No | Naver login cookie for Cafe crawling (required for members-only content) |
 | `TWITTER_BEARER_TOKEN` | No | Twitter API v2 Bearer Token for tweet replies |
 | `THREADS_ACCESS_TOKEN` | No | Meta Threads API access token for post content and replies |

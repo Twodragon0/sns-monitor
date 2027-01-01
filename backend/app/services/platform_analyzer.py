@@ -63,6 +63,7 @@ def _pin_dns(host, ip):
     finally:
         _pinning_state.map = cur
 
+from ..config import Config
 from .platforms import (
     YouTubeMixin, DCInsideMixin, NaverCafeMixin,
     RedditMixin, TwitterMixin, ThreadsMixin, OtherPlatformsMixin,
@@ -154,8 +155,8 @@ class PlatformAnalyzer(
         self._naver_search_client_id = self._http.naver_search_client_id
         self._naver_search_client_secret = self._http.naver_search_client_secret
 
-        # Rate limit tracking for Naver Open API (25,000 calls/day)
-        self._naver_api_daily_limit = 25000
+        # Rate limit tracking for Naver Open API (NAVER_SEARCH_DAILY_LIMIT)
+        self._naver_api_daily_limit = Config.NAVER_SEARCH_DAILY_LIMIT
         self._naver_api_call_count = 0
         self._naver_api_count_date = ""
         self._redis = None
@@ -384,7 +385,7 @@ class PlatformAnalyzer(
         ]
 
     # --- Unified rate limit helpers (thin wrappers around RateLimiterService) ---
-    # API limits: YouTube 10,000 quota/day, Reddit 600 req/10min, Naver 25,000/day
+    # API limits: YouTube 10,000 quota/day, Reddit 600 req/10min, Naver Config.NAVER_SEARCH_DAILY_LIMIT/day
 
     def _sync_rate_limiter_redis(self):
         """Keep RateLimiterService in sync with self._redis (supports test injection)."""

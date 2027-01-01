@@ -1,10 +1,13 @@
 """Unit tests for RateLimiterService (backend/app/services/rate_limiter.py)."""
 
+import importlib.util
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app import config as config_module
+from app.config import Config
 from app.services.rate_limiter import RateLimiterService, KST
 
 
@@ -324,7 +327,7 @@ class TestCheck:
 
     def test_check_naver_search_limit(self, svc):
         allowed, count, limit = svc.check("naver_search")
-        assert limit == 25000
+        assert limit == Config.NAVER_SEARCH_DAILY_LIMIT
 
     def test_check_reddit_limit(self, svc):
         allowed, count, limit = svc.check("reddit")
@@ -413,7 +416,7 @@ class TestGetUsage:
         usage = svc.get_usage(
             naver_configured=True, youtube_configured=True, reddit_configured=True
         )
-        assert usage["naver_search"]["daily_limit"] == 25000
+        assert usage["naver_search"]["daily_limit"] == Config.NAVER_SEARCH_DAILY_LIMIT
         assert usage["youtube"]["daily_limit"] == 10000
         assert usage["reddit"]["daily_limit"] == 600
 
@@ -537,8 +540,32 @@ class TestEdgeCases:
     def test_youtube_api_limit_is_10000(self):
         assert RateLimiterService._API_LIMITS["youtube"]["limit"] == 10000
 
-    def test_naver_api_limit_is_25000(self):
-        assert RateLimiterService._API_LIMITS["naver_search"]["limit"] == 25000
+    def test_naver_api_limit_comes_from_config(self):
+        limit = RateLimiterService._API_LIMITS["naver_search"]["limit"]
+        assert limit == Config.NAVER_SEARCH_DAILY_LIMIT
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            (None, 5000),
+            ("", 5000),
+            (" 25000 ", 25000),
+            ("1", 1),
+            ("0", 5000),
+            ("-1", 5000),
+            ("5,000", 5000),
+            ("abc", 5000),
+        ],
+    )
+    def test_naver_daily_limit_env(self, monkeypatch, raw, expected):
+        monkeypatch.delenv("NAVER_SEARCH_DAILY_LIMIT", raising=False)
+        if raw is not None:
+            monkeypatch.setenv("NAVER_SEARCH_DAILY_LIMIT", raw)
+        # Run config.py under another name so the shared Config class is not replaced.
+        spec = importlib.util.spec_from_file_location("fresh_config", config_module.__file__)
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        assert fresh.Config.NAVER_SEARCH_DAILY_LIMIT == expected
 
     def test_reddit_api_limit_is_600(self):
         assert RateLimiterService._API_LIMITS["reddit"]["limit"] == 600

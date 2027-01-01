@@ -129,6 +129,11 @@ class TestPlatformAnalyzerRateLimiting:
             allowed, count, limit = analyzer._rate_check("youtube")
             assert allowed is False
 
+    def test_naver_daily_limit_matches_rate_limiter(self):
+        """The cafe search guard and the shared limiter use the same daily limit."""
+        analyzer = self._make_analyzer()
+        assert analyzer._naver_api_daily_limit == analyzer._rate_check("naver_search")[2]
+
     def test_naver_api_compat_aliases(self):
         """_get_naver_api_count / _incr_naver_api_count are aliases (lines 445-449)."""
         analyzer = self._make_analyzer()
