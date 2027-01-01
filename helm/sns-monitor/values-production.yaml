@@ -125,8 +125,6 @@ crawlers:
     schedule: "0 */4 * * *"  # Every 4 hours
   dcinside:
     schedule: "0 */2 * * *"  # Every 2 hours
-  twitter:
-    schedule: "0 * * * *"    # Every hour
 
 # Production config - use real AWS endpoints
 config:
