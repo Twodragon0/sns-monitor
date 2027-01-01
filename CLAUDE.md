@@ -71,7 +71,7 @@ User → Frontend (host :3080)
 │   │   │   ├── members.py    # /api/group-{a,b,c}/members, /api/group-{a,b,c}/channel
 │   │   │   ├── vuddy.py      # /api/vuddy/creators
 │   │   │   ├── dcinside.py   # /api/dcinside/galleries, /api/dcinside/gallery-posts
-│   │   │   └── data.py       # /api/data, /api/crawler/results, /api/twitter/search
+│   │   │   └── data.py       # /api/data, /api/crawler/results
 │   │   ├── services/
 │   │   │   ├── platform_analyzer.py  # Multi-platform URL analyzer
 │   │   │   ├── sentiment.py  # Sentiment analysis utilities

@@ -1,12 +1,10 @@
 """
-Data, Crawler results, and Twitter search API routes.
+Data and Crawler results API routes.
 
-- get_data: delegates to legacy api_handlers (handles both LOCAL and S3 modes).
-- crawler_results / twitter_search: direct implementation for LOCAL_MODE;
-  falls back to legacy api_handlers for S3 mode.
+- get_data: not supported; always returns 501.
+- crawler_results: saves crawler output in LOCAL_MODE; returns 501 otherwise.
 """
 
-import glob
 import json
 import logging
 import os
@@ -14,13 +12,11 @@ import re
 import secrets
 from datetime import datetime
 
-import requests
 from flask import jsonify, request
 
-from . import data_bp, csrf_protect
+from . import data_bp
 from .. import limiter
 from ..config import Config
-from ..services.local_data import decimal_default
 
 logger = logging.getLogger(__name__)
 
@@ -30,55 +26,6 @@ _SAFE_ID_RE = re.compile(r'^[a-zA-Z0-9_@-]{1,128}$')
 # ---------------------------------------------------------------------------
 # Local helpers (used when Config.LOCAL_MODE is True)
 # ---------------------------------------------------------------------------
-
-def _fetch_tweets_from_crawler(twitter_crawler_endpoint: str, keyword: str):
-    """Twitter 크롤러 API를 호출하여 트윗 데이터를 가져옴."""
-    tweets, replies = [], []
-    try:
-        response = requests.post(
-            f"{twitter_crawler_endpoint}/crawl",
-            json={'keywords': [keyword]},
-            timeout=30,
-            verify=True,
-        )
-        if response.status_code != 200:
-            return tweets, replies
-        data = response.json()
-        results = data.get('results', [])
-        if not results:
-            return tweets, replies
-        keyword_result = results[0]
-        tweets = keyword_result.get('tweets', [])
-        replies = keyword_result.get('replies', [])
-    except Exception as e:
-        logger.error("Error calling Twitter crawler: %s", e, exc_info=True)
-    return tweets, replies
-
-
-def _load_tweets_from_local_files(keyword: str):
-    """로컬 파일 시스템에서 키워드와 관련된 트위터 데이터를 로드."""
-    tweets, replies = [], []
-    twitter_data_dir = os.path.join(Config.LOCAL_DATA_DIR, 'twitter')
-    if not os.path.exists(twitter_data_dir):
-        return tweets, replies
-    for file_path in glob.glob(os.path.join(twitter_data_dir, '**/*.json'), recursive=True):
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            if keyword.lower() not in json.dumps(data, ensure_ascii=False).lower():
-                continue
-            if 'tweets' in data:
-                tweets.extend(data['tweets'])
-            if 'data' in data:
-                for item in data['data']:
-                    if 'tweet' in item:
-                        tweets.append(item['tweet'])
-                    if 'replies' in item:
-                        replies.extend(item['replies'])
-        except Exception as e:
-            logger.error("Error reading twitter data file %s: %s", file_path, e, exc_info=True)
-    return tweets, replies
-
 
 def _save_youtube_result(result: dict, timestamp: str):
     """YouTube 크롤러 결과를 로컬 파일 시스템에 저장."""
@@ -218,128 +165,4 @@ def crawler_results():
         }), 200
     except Exception as e:
         logger.error("Error saving crawler results: %s", e, exc_info=True)
-        return jsonify({'error': 'Internal server error'}), 500
-
-
-@data_bp.route('/api/twitter/search', methods=['POST'])
-@limiter.limit("60 per minute")
-@csrf_protect
-def twitter_search():
-    """Twitter 키워드 검색
-    키워드로 트윗 및 답글을 검색합니다. 크롤러 API 호출과 로컬 파일 검색을 병행합니다.
-    bulk_search 액션으로 여러 키워드를 동시에 검색할 수 있습니다.
-    ---
-    tags:
-      - 데이터
-    parameters:
-      - name: body
-        in: body
-        required: true
-        schema:
-          type: object
-          properties:
-            action:
-              type: string
-              enum: [search, bulk_search]
-              description: "검색 액션 (기본값: search)"
-            keyword:
-              type: string
-              description: "검색 키워드 (search 액션 시 필수, 최대 100자)"
-            keywords:
-              type: array
-              items:
-                type: string
-              description: "검색 키워드 목록 (bulk_search 액션 시 사용)"
-    responses:
-      200:
-        description: "검색 성공"
-        schema:
-          type: object
-          properties:
-            tweets:
-              type: array
-            replies:
-              type: array
-            keyword:
-              type: string
-            total_tweets:
-              type: integer
-            total_replies:
-              type: integer
-      400:
-        description: "잘못된 요청 (유효하지 않은 액션 또는 키워드)"
-      501:
-        description: "LOCAL_MODE=true 설정 필요"
-      500:
-        description: "서버 내부 오류"
-    """
-    if not Config.LOCAL_MODE:
-        return jsonify({"error": "S3 mode not supported. Set LOCAL_MODE=true"}), 501
-
-    try:
-        body = request.get_json(force=True, silent=True) or {}
-        action = body.get('action', 'search')
-        if action not in ('search', 'bulk_search'):
-            return jsonify({'error': 'Invalid action'}), 400
-
-        twitter_crawler_endpoint = os.environ.get(
-            'TWITTER_CRAWLER_ENDPOINT', 'http://twitter-crawler:5000'
-        )
-        MAX_KEYWORD_LENGTH = 100
-
-        if action == 'bulk_search':
-            MAX_BULK_KEYWORDS = 20
-            keywords = body.get('keywords', [])
-            if not isinstance(keywords, list) or len(keywords) > MAX_BULK_KEYWORDS:
-                return jsonify({'error': f'keywords must be a list of max {MAX_BULK_KEYWORDS} items'}), 400
-            keywords = [k for k in keywords if isinstance(k, str) and k.strip() and len(k) <= MAX_KEYWORD_LENGTH]
-            if not keywords:
-                return jsonify({'error': 'At least one valid keyword is required'}), 400
-            bulk_results = {}
-            for keyword in keywords:
-                try:
-                    tweets, replies = _fetch_tweets_from_crawler(twitter_crawler_endpoint, keyword)
-                    local_tweets, local_replies = _load_tweets_from_local_files(keyword)
-                    tweets.extend(local_tweets)
-                    replies.extend(local_replies)
-                    bulk_results[keyword] = {
-                        'tweets': tweets,
-                        'replies': replies,
-                        'total_tweets': len(tweets),
-                    }
-                except Exception as e:
-                    logger.error("Error searching keyword '%s': %s", keyword, e, exc_info=True)
-                    bulk_results[keyword] = {'tweets': [], 'replies': [], 'error': 'Internal server error'}
-            return (
-                json.dumps({'results': bulk_results}, default=decimal_default, ensure_ascii=False),
-                200,
-                {'Content-Type': 'application/json'},
-            )
-
-        keyword = (body.get('keyword', '') or '').strip()
-        if not keyword or len(keyword) > MAX_KEYWORD_LENGTH:
-            return jsonify({'error': 'Keyword must be 1-100 characters'}), 400
-
-        tweets, replies = _fetch_tweets_from_crawler(twitter_crawler_endpoint, keyword)
-        local_tweets, local_replies = _load_tweets_from_local_files(keyword)
-        tweets.extend(local_tweets)
-        replies.extend(local_replies)
-
-        return (
-            json.dumps(
-                {
-                    'tweets': tweets,
-                    'replies': replies,
-                    'keyword': keyword,
-                    'total_tweets': len(tweets),
-                    'total_replies': len(replies),
-                },
-                default=decimal_default,
-                ensure_ascii=False,
-            ),
-            200,
-            {'Content-Type': 'application/json'},
-        )
-    except Exception as e:
-        logger.error("Error in Twitter search: %s", e, exc_info=True)
         return jsonify({'error': 'Internal server error'}), 500

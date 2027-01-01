@@ -1,9 +1,8 @@
-"""Tests for data.py Blueprint - crawler results and twitter search routes."""
+"""Tests for data.py Blueprint - crawler results routes."""
 
-import json
 import os
 import tempfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -66,60 +65,6 @@ class TestSaveDcinsideResult:
                 assert ok is True
                 saved_path = os.path.join(tmpdir, 'dcinside', 'test-gallery', '2024-01-01-00-00-00.json')
                 assert os.path.exists(saved_path)
-
-
-class TestLoadTweetsFromLocalFiles:
-    def test_missing_twitter_dir_returns_empty(self):
-        from app.api.data import _load_tweets_from_local_files
-        with patch('app.api.data.Config') as mock_cfg:
-            mock_cfg.LOCAL_DATA_DIR = '/nonexistent/dir'
-            tweets, replies = _load_tweets_from_local_files('test')
-            assert tweets == []
-            assert replies == []
-
-    def test_loads_tweets_from_matching_file(self):
-        from app.api.data import _load_tweets_from_local_files
-        with tempfile.TemporaryDirectory() as tmpdir:
-            twitter_dir = os.path.join(tmpdir, 'twitter')
-            os.makedirs(twitter_dir)
-            data = {'tweets': [{'text': 'hello keyword world'}]}
-            with open(os.path.join(twitter_dir, 'test.json'), 'w') as f:
-                json.dump(data, f)
-            with patch('app.api.data.Config') as mock_cfg:
-                mock_cfg.LOCAL_DATA_DIR = tmpdir
-                tweets, replies = _load_tweets_from_local_files('keyword')
-                assert len(tweets) == 1
-
-    def test_skips_non_matching_files(self):
-        from app.api.data import _load_tweets_from_local_files
-        with tempfile.TemporaryDirectory() as tmpdir:
-            twitter_dir = os.path.join(tmpdir, 'twitter')
-            os.makedirs(twitter_dir)
-            data = {'tweets': [{'text': 'unrelated content'}]}
-            with open(os.path.join(twitter_dir, 'test.json'), 'w') as f:
-                json.dump(data, f)
-            with patch('app.api.data.Config') as mock_cfg:
-                mock_cfg.LOCAL_DATA_DIR = tmpdir
-                tweets, replies = _load_tweets_from_local_files('keyword_not_present')
-                assert tweets == []
-
-    def test_loads_data_array_format(self):
-        from app.api.data import _load_tweets_from_local_files
-        with tempfile.TemporaryDirectory() as tmpdir:
-            twitter_dir = os.path.join(tmpdir, 'twitter')
-            os.makedirs(twitter_dir)
-            data = {
-                'data': [
-                    {'tweet': {'text': 'keyword tweet'}, 'replies': [{'text': 'reply1'}]},
-                ]
-            }
-            with open(os.path.join(twitter_dir, 'test.json'), 'w') as f:
-                json.dump(data, f)
-            with patch('app.api.data.Config') as mock_cfg:
-                mock_cfg.LOCAL_DATA_DIR = tmpdir
-                tweets, replies = _load_tweets_from_local_files('keyword')
-                assert len(tweets) == 1
-                assert len(replies) == 1
 
 
 class TestGetDataRoute:
@@ -187,118 +132,6 @@ class TestCrawlerResultsRoute:
             assert resp.status_code == 503
 
 
-class TestTwitterSearchRoute:
-    @patch('app.api.data.Config')
-    def test_s3_mode_returns_501(self, mock_cfg, client):
-        mock_cfg.LOCAL_MODE = False
-        resp = client.post('/api/twitter/search', json={'action': 'search'})
-        assert resp.status_code == 501
-
-    def test_invalid_action_returns_400(self, client):
-        resp = client.post('/api/twitter/search', json={'action': 'invalid_action'})
-        assert resp.status_code == 400
-        assert 'error' in resp.get_json()
-
-    def test_search_without_keyword_returns_400(self, client):
-        resp = client.post('/api/twitter/search', json={'action': 'search', 'keyword': ''})
-        assert resp.status_code == 400
-
-    @patch('app.api.data._fetch_tweets_from_crawler', return_value=([], []))
-    @patch('app.api.data._load_tweets_from_local_files', return_value=([], []))
-    def test_search_with_keyword_returns_200(self, mock_local, mock_crawler, client):
-        resp = client.post('/api/twitter/search', json={'action': 'search', 'keyword': 'test'})
-        assert resp.status_code == 200
-        data = json.loads(resp.data)
-        assert 'tweets' in data
-        assert data['keyword'] == 'test'
-
-    @patch('app.api.data._fetch_tweets_from_crawler', return_value=([{'text': 'tweet1'}], []))
-    @patch('app.api.data._load_tweets_from_local_files', return_value=([], []))
-    def test_search_returns_tweet_count(self, mock_local, mock_crawler, client):
-        resp = client.post('/api/twitter/search', json={'action': 'search', 'keyword': 'test'})
-        data = json.loads(resp.data)
-        assert data['total_tweets'] == 1
-
-    @patch('app.api.data._fetch_tweets_from_crawler', return_value=([], []))
-    @patch('app.api.data._load_tweets_from_local_files', return_value=([], []))
-    def test_bulk_search_returns_results_dict(self, mock_local, mock_crawler, client):
-        resp = client.post('/api/twitter/search', json={
-            'action': 'bulk_search',
-            'keywords': ['kw1', 'kw2'],
-        })
-        assert resp.status_code == 200
-        data = json.loads(resp.data)
-        assert 'results' in data
-        assert 'kw1' in data['results']
-        assert 'kw2' in data['results']
-
-    @patch('app.api.data._fetch_tweets_from_crawler', return_value=([], []))
-    @patch('app.api.data._load_tweets_from_local_files', return_value=([], []))
-    def test_bulk_search_empty_keywords(self, mock_local, mock_crawler, client):
-        resp = client.post('/api/twitter/search', json={
-            'action': 'bulk_search',
-            'keywords': [],
-        })
-        assert resp.status_code == 400
-        data = resp.get_json()
-        assert 'error' in data
-
-
-class TestFetchTweetsFromCrawler:
-    @patch('requests.post')
-    def test_successful_response(self, mock_post):
-        from app.api.data import _fetch_tweets_from_crawler
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            'results': [{'tweets': [{'text': 'hi'}], 'replies': []}]
-        }
-        mock_post.return_value = mock_response
-        tweets, replies = _fetch_tweets_from_crawler('http://crawler:5000', 'keyword')
-        assert len(tweets) == 1
-
-    @patch('requests.post', side_effect=Exception('connection refused'))
-    def test_exception_returns_empty(self, mock_post):
-        from app.api.data import _fetch_tweets_from_crawler
-        tweets, replies = _fetch_tweets_from_crawler('http://crawler:5000', 'keyword')
-        assert tweets == []
-        assert replies == []
-
-    @patch('requests.post')
-    def test_non_200_response_returns_empty(self, mock_post):
-        from app.api.data import _fetch_tweets_from_crawler
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_post.return_value = mock_response
-        tweets, replies = _fetch_tweets_from_crawler('http://crawler:5000', 'keyword')
-        assert tweets == []
-        assert replies == []
-
-    @patch('requests.post')
-    def test_empty_results_array_returns_empty(self, mock_post):
-        from app.api.data import _fetch_tweets_from_crawler
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {'results': []}
-        mock_post.return_value = mock_response
-        tweets, replies = _fetch_tweets_from_crawler('http://crawler:5000', 'keyword')
-        assert tweets == []
-        assert replies == []
-
-
-class TestLoadTweetsFileException:
-    def test_bad_json_file_skipped(self, tmp_path):
-        from app.api.data import _load_tweets_from_local_files
-        twitter_dir = tmp_path / 'twitter'
-        twitter_dir.mkdir()
-        (twitter_dir / 'bad.json').write_text('not valid json{{{')
-        with patch('app.api.data.Config') as mock_cfg:
-            mock_cfg.LOCAL_DATA_DIR = str(tmp_path)
-            tweets, replies = _load_tweets_from_local_files('keyword')
-        assert tweets == []
-        assert replies == []
-
-
 class TestSaveDcinsideResultException:
     def test_write_error_raises(self, tmp_path):
         from app.api.data import _save_dcinside_result
@@ -319,29 +152,3 @@ class TestCrawlerResultsException:
             }, headers=self._TOKEN_HEADER)
             assert resp.status_code == 500
             assert 'error' in resp.get_json()
-
-
-class TestTwitterSearchExceptions:
-    @patch('app.api.data._fetch_tweets_from_crawler', side_effect=RuntimeError('network down'))
-    @patch('app.api.data._load_tweets_from_local_files', return_value=([], []))
-    def test_bulk_search_per_keyword_error_graceful(self, mock_local, mock_crawler, client):
-        resp = client.post('/api/twitter/search', json={
-            'action': 'bulk_search',
-            'keywords': ['kw1'],
-        })
-        assert resp.status_code == 200
-        import json as _json
-        data = _json.loads(resp.data)
-        assert 'kw1' in data['results']
-        assert 'error' in data['results']['kw1']
-
-    @patch('app.api.data._load_tweets_from_local_files', side_effect=RuntimeError('crash'))
-    @patch('app.api.data._fetch_tweets_from_crawler', return_value=([], []))
-    def test_search_outer_exception_returns_500(self, mock_crawler, mock_local, client):
-        # _load_tweets_from_local_files raising triggers the outer except block
-        resp = client.post('/api/twitter/search', json={
-            'action': 'search',
-            'keyword': 'test',
-        })
-        assert resp.status_code == 500
-        assert 'error' in resp.get_json()
