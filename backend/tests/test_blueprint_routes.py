@@ -144,18 +144,6 @@ class TestDataBlueprint:
         assert resp.status_code == 501
         assert 'error' in resp.get_json()
 
-    def test_twitter_search_local_mode(self, client):
-        """twitter_search handles LOCAL_MODE requests."""
-        resp = client.post('/api/twitter/search', json={'action': 'search', 'keywords': ['test']})
-        assert resp.status_code in (200, 400, 500)
-
-    @patch('app.api.data.Config')
-    def test_twitter_search_s3_mode_returns_501(self, mock_cfg, client):
-        mock_cfg.LOCAL_MODE = False
-        resp = client.post('/api/twitter/search', json={'action': 'search'})
-        assert resp.status_code == 501
-        assert 'error' in resp.get_json()
-
 
 class TestDashboardStats:
     """Tests for dashboard.py stats route uncovered paths (lines 51-62)."""

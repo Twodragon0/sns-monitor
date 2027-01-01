@@ -50,7 +50,7 @@ backend/
       members.py                  # GET /api/<group>/members, /api/<group>/channel (group-a,b,c)
       vuddy.py                    # GET /api/vuddy/creators
       dcinside.py                 # GET /api/dcinside/galleries, /api/dcinside/gallery-posts
-      data.py                     # GET /api/data, /api/crawler/results, /api/twitter/search
+      data.py                     # GET /api/data, /api/crawler/results
     services/
       platform_analyzer.py        # PlatformAnalyzer: URL→플랫폼 감지 및 분석 디스패처
       sentiment.py                # 키워드 기반 감성 분석 유틸리티
@@ -298,7 +298,6 @@ GET  /api/vuddy/creators
 # 데이터
 GET  /api/data
 GET  /api/crawler/results
-GET  /api/twitter/search
 
 # 인증 (OAuth 2.0 PKCE)
 GET  /api/auth/me
