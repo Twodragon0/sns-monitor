@@ -1,7 +1,7 @@
 """Targeted tests to boost coverage for app/api/members.py and app/api/dashboard.py.
 
 Covers uncovered lines:
-  members.py  : 119, 230, 287-300, 342-362, 389-408, 425-427, 434-441, 475-477, 490, 548-550
+  members.py  : 119, 230, 287-300, 342-362, 389-408, 425-427, 434-441, 548-550
   dashboard.py: 78-83, 88, 103-106, 144
 """
 
@@ -377,13 +377,16 @@ class TestHandleChannelAllGroupALocal:
 class TestHandleChannelSpecificLocalDataFound:
     """Lines 425-427, 434-441: channel data found paths."""
 
-    def test_group_a_triggers_crawler_when_no_data(self, client):
-        """Lines 425-427: group-a triggers crawler when channel not found."""
+    def test_group_a_unknown_channel_returns_empty_without_request(self, client):
+        """An unknown group-a channel returns an empty result and calls no other service."""
         with patch('app.api.members._find_channel_files_local', return_value=[]), \
-             patch('app.api.members._trigger_youtube_crawler') as mock_trigger:
+             patch('requests.sessions.Session.request') as mock_request:
             resp = client.get('/api/group-a/channel?channel_handle=@newchannel')
         assert resp.status_code == 200
-        mock_trigger.assert_called_once_with('@newchannel')
+        body = resp.get_json()
+        assert body['channel_handle'] == '@newchannel'
+        assert body['videos'] == []
+        mock_request.assert_not_called()
 
     def test_channel_data_found_builds_response(self, tmp_path):
         """Lines 434-441: when matching channel file exists, result is built."""
@@ -412,7 +415,7 @@ class TestHandleChannelSpecificLocalDataFound:
             from app import create_app
             app = create_app()
             with app.test_request_context('/api/group-b/channel?channel_handle=@testch'):
-                result = _handle_channel_specific_local('group-b', '@testch')
+                result = _handle_channel_specific_local('@testch')
 
         assert result['statusCode'] == 200
         body = json.loads(result['body'])
@@ -427,91 +430,12 @@ class TestHandleChannelSpecificLocalDataFound:
         with patch('app.api.members._find_channel_files_local', return_value=[]):
             app = create_app()
             with app.test_request_context('/api/group-b/channel?channel_handle=@unknown'):
-                result = _handle_channel_specific_local('group-b', '@unknown')
+                result = _handle_channel_specific_local('@unknown')
 
         body = json.loads(result['body'])
         assert body['channel_handle'] == '@unknown'
         assert body['videos'] == []
         assert body['total_comments'] == 0
-
-
-class TestTriggerYoutubeCrawler:
-    """Lines 475-477, 490: _trigger_youtube_crawler success path."""
-
-    def test_trigger_success_logs_info(self):
-        """Lines 475-490: successful POST to crawler endpoint."""
-        from app.api.members import _trigger_youtube_crawler
-        mock_requests = MagicMock()
-        mock_response = MagicMock()
-        mock_requests.post.return_value = mock_response
-
-        with patch.dict('sys.modules', {'requests': mock_requests}):
-            # Re-import to pick up the mock
-            import importlib
-            import app.api.members as members_mod
-            original = members_mod._trigger_youtube_crawler
-
-            # Call with patched requests inside the function
-            with patch('app.api.members.os.environ.get', return_value='http://test-crawler:5000/invoke'):
-                # Patch requests inside the function's try block
-                import sys
-                real_requests = sys.modules.get('requests')
-                mock_req = MagicMock()
-                mock_req.post.return_value = MagicMock()
-                sys.modules['requests'] = mock_req
-                try:
-                    _trigger_youtube_crawler('@testhandle')
-                finally:
-                    if real_requests is not None:
-                        sys.modules['requests'] = real_requests
-                    elif 'requests' in sys.modules:
-                        del sys.modules['requests']
-
-            mock_req.post.assert_called_once()
-            call_kwargs = mock_req.post.call_args
-            assert '@testhandle' in str(call_kwargs)
-
-    def test_trigger_post_exception_logged(self):
-        """Lines 492-493: exception from POST is caught and logged."""
-        from app.api.members import _trigger_youtube_crawler
-        import sys
-        real_requests = sys.modules.get('requests')
-        mock_req = MagicMock()
-        mock_req.post.side_effect = Exception("connection refused")
-        sys.modules['requests'] = mock_req
-        try:
-            # Should not raise
-            _trigger_youtube_crawler('@badhandle')
-        finally:
-            if real_requests is not None:
-                sys.modules['requests'] = real_requests
-            elif 'requests' in sys.modules:
-                del sys.modules['requests']
-
-    def test_trigger_import_error_handled(self):
-        """Lines 475-477: ImportError when requests not installed is handled."""
-        import sys
-        import builtins
-
-        from app.api.members import _trigger_youtube_crawler
-
-        # Remove requests from cache and block re-import to force ImportError path
-        real_requests = sys.modules.pop('requests', None)
-        real_import = builtins.__import__
-
-        def mock_import(name, *args, **kwargs):
-            if name == 'requests':
-                raise ImportError("requests not available")
-            return real_import(name, *args, **kwargs)
-
-        builtins.__import__ = mock_import
-        try:
-            # Should return silently without raising
-            _trigger_youtube_crawler('@test')
-        finally:
-            builtins.__import__ = real_import
-            if real_requests is not None:
-                sys.modules['requests'] = real_requests
 
 
 class TestMakeChannelViewExceptionHandler:
