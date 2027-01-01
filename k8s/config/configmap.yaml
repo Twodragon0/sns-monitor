@@ -20,7 +20,6 @@ data:
   LLM_ANALYZER_ENDPOINT: "http://llm-analyzer:5000"
   TELEGRAM_CRAWLER_ENDPOINT: "http://telegram-crawler:5000"
   RSS_CRAWLER_ENDPOINT: "http://rss-crawler:5000"
-  TWITTER_CRAWLER_ENDPOINT: "http://twitter-crawler:5000"
   INSTAGRAM_CRAWLER_ENDPOINT: "http://instagram-crawler:5000"
   FACEBOOK_CRAWLER_ENDPOINT: "http://facebook-crawler:5000"
   THREADS_CRAWLER_ENDPOINT: "http://threads-crawler:5000"

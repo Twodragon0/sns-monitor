@@ -204,9 +204,6 @@ crawlers:
     galleries: "example-gallery-1,example-gallery-2,example-gallery-3"
     maxPages: 3
 
-  twitter:
-    enabled: false
-
 # ============================================
 # Redis (Port: 6379) - Standalone deployment
 # ============================================
