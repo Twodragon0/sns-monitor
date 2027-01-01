@@ -17,6 +17,7 @@ Covers previously missing lines:
 
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -43,7 +44,7 @@ def _make_anthropic_mock(text: str = "response text") -> MagicMock:
     """Build a minimal mock that looks like an anthropic client."""
     mock_client = MagicMock()
     mock_response = MagicMock()
-    mock_response.content = [MagicMock(text=text)]
+    mock_response.content = [MagicMock(type="text", text=text)]
     mock_client.messages.create.return_value = mock_response
     return mock_client
 
@@ -499,7 +500,7 @@ class TestCallOpenai:
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from app.services.llm_analyzer import _call_openai
             result = _call_openai(
-                "gpt-4o-mini", "analyze this", is_question=False, api_key="sk-test"
+                "gpt-6-luna", "analyze this", is_question=False, api_key="sk-test"
             )
         assert result["success"] is True
         assert result["provider"] == "openai"
@@ -514,7 +515,7 @@ class TestCallOpenai:
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from app.services.llm_analyzer import _call_openai
             result = _call_openai(
-                "gpt-4o-mini", "hi?", is_question=True, api_key="sk-test"
+                "gpt-6-luna", "hi?", is_question=True, api_key="sk-test"
             )
         assert result["success"] is True
         assert result["response"] == "GPT says hello"
@@ -558,11 +559,11 @@ class TestCallSummarizeOpenai:
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from app.services.llm_analyzer import _call_summarize_openai
             result = _call_summarize_openai(
-                "gpt-4o-mini", "summarize this", api_key="sk-test"
+                "gpt-6-luna", "summarize this", api_key="sk-test"
             )
         assert result["summary"] == "## GPT Summary\nContent here."
         assert result["source"] == "openai"
-        assert result["model"] == "gpt-4o-mini"
+        assert result["model"] == "gpt-6-luna"
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +645,7 @@ class TestChatOpenai:
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from app.services.llm_analyzer import _chat_openai
             result = _chat_openai(
-                "gpt-4o-mini",
+                "gpt-6-luna",
                 "SNS context",
                 "Tell me more",
                 [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
@@ -653,7 +654,7 @@ class TestChatOpenai:
         assert result["success"] is True
         assert result["response"] == "GPT chat reply"
         assert result["provider"] == "openai"
-        assert result["model"] == "gpt-4o-mini"
+        assert result["model"] == "gpt-6-luna"
 
     @patch("app.services.llm_analyzer.Config")
     def test_chat_empty_history(self, mock_config):
@@ -665,7 +666,7 @@ class TestChatOpenai:
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from app.services.llm_analyzer import _chat_openai
             result = _chat_openai(
-                "gpt-4o-mini", "context", "question", [], api_key="sk-test"
+                "gpt-6-luna", "context", "question", [], api_key="sk-test"
             )
         call_kwargs = mock_client.chat.completions.create.call_args[1]
         # system message + user message = 2
@@ -688,8 +689,113 @@ class TestChatOpenai:
         with patch.dict(sys.modules, {"openai": mock_openai}):
             from app.services.llm_analyzer import _chat_openai
             result = _chat_openai(
-                "gpt-4o-mini", "context", "new", history, api_key="sk-test"
+                "gpt-6-luna", "context", "new", history, api_key="sk-test"
             )
         call_kwargs = mock_client.chat.completions.create.call_args[1]
         # system + 10 history + 1 new = 12
         assert len(call_kwargs["messages"]) == 12
+
+
+# ---------------------------------------------------------------------------
+# Request options and answer text for the default (reasoning) models
+# ---------------------------------------------------------------------------
+
+def _block(block_type: str, **fields) -> SimpleNamespace:
+    return SimpleNamespace(type=block_type, **fields)
+
+
+def _run_anthropic(name: str, model: str, client):
+    sdk = MagicMock()
+    sdk.Anthropic.return_value = client
+    args = {
+        "_call_anthropic": (model, "prompt", True),
+        "_call_summarize_anthropic": (model, "prompt"),
+        "_chat_anthropic": (model, "context", "message", []),
+    }[name]
+    with patch.dict(sys.modules, {"anthropic": sdk}):
+        return getattr(mod, name)(*args, api_key="sk-ant-test")
+
+
+def _run_openai(name: str, model: str, client):
+    sdk = MagicMock()
+    sdk.OpenAI.return_value = client
+    args = {
+        "_call_openai": (model, "prompt", True),
+        "_call_summarize_openai": (model, "prompt"),
+        "_chat_openai": (model, "context", "message", []),
+    }[name]
+    with patch.dict(sys.modules, {"openai": sdk}):
+        return getattr(mod, name)(*args, api_key="sk-test")
+
+
+ANTHROPIC_CALLS = ["_call_anthropic", "_call_summarize_anthropic", "_chat_anthropic"]
+OPENAI_CALLS = ["_call_openai", "_call_summarize_openai", "_chat_openai"]
+
+
+class TestReasoningModels:
+    @pytest.mark.parametrize("name", ANTHROPIC_CALLS)
+    def test_anthropic_skips_thinking_blocks(self, name):
+        client = _make_anthropic_mock()
+        client.messages.create.return_value = SimpleNamespace(
+            content=[_block("thinking", thinking=""), _block("text", text="ans"), _block("text", text="wer")],
+            stop_reason="end_turn",
+        )
+        result = _run_anthropic(name, mod._DEFAULT_ANTHROPIC_MODEL, client)
+        assert result.get("response", result.get("summary")) == "answer"
+
+    @pytest.mark.parametrize("name", ANTHROPIC_CALLS)
+    @pytest.mark.parametrize("blocks", [[], [_block("text", text=" \n")]])
+    def test_anthropic_without_text_raises(self, name, blocks):
+        client = _make_anthropic_mock()
+        client.messages.create.return_value = SimpleNamespace(
+            content=[_block("thinking", thinking=""), *blocks], stop_reason="max_tokens"
+        )
+        with pytest.raises(ValueError, match="max_tokens"):
+            _run_anthropic(name, mod._DEFAULT_ANTHROPIC_MODEL, client)
+
+    @pytest.mark.parametrize("name", ANTHROPIC_CALLS)
+    def test_anthropic_request_options(self, name):
+        client = _make_anthropic_mock()
+        _run_anthropic(name, mod._DEFAULT_ANTHROPIC_MODEL, client)
+        kwargs = client.messages.create.call_args[1]
+        assert kwargs["max_tokens"] == mod._LLM_MAX_OUTPUT_TOKENS
+        assert kwargs["output_config"] == {"effort": "low"}
+        assert not {"temperature", "top_p", "top_k", "thinking"} & kwargs.keys()
+
+        _run_anthropic(name, "claude-haiku-4-5", client)
+        assert "output_config" not in client.messages.create.call_args[1]
+
+    @pytest.mark.parametrize("name", OPENAI_CALLS)
+    def test_openai_request_options(self, name):
+        client = _make_openai_mock()
+        _run_openai(name, mod._DEFAULT_OPENAI_MODEL, client)
+        kwargs = client.chat.completions.create.call_args[1]
+        assert kwargs["max_completion_tokens"] == mod._LLM_MAX_OUTPUT_TOKENS
+        assert kwargs["reasoning_effort"] == "low"
+        assert not {"max_tokens", "temperature"} & kwargs.keys()
+
+        _run_openai(name, "custom-model", client)
+        assert "reasoning_effort" not in client.chat.completions.create.call_args[1]
+
+    @pytest.mark.parametrize("name", OPENAI_CALLS)
+    @pytest.mark.parametrize("content", [None, "", " \n"])
+    def test_openai_without_text_raises(self, name, content):
+        client = _make_openai_mock(content)
+        client.chat.completions.create.return_value.choices[0].finish_reason = "length"
+        with pytest.raises(ValueError, match="length"):
+            _run_openai(name, mod._DEFAULT_OPENAI_MODEL, client)
+
+    @patch("app.services.llm_analyzer.Config")
+    def test_sdk_helpers_use_the_same_defaults(self, mock_config):
+        mock_config.LLM_MODEL = ""
+        anthropic_client, openai_client = _make_anthropic_mock(), _make_openai_mock()
+        sdks = {"anthropic": MagicMock(), "openai": MagicMock()}
+        sdks["anthropic"].Anthropic.return_value = anthropic_client
+        sdks["openai"].OpenAI.return_value = openai_client
+        with patch.dict(sys.modules, sdks):
+            _call_sdk_anthropic("hello")
+            _call_sdk_openai("hello")
+        sent = anthropic_client.messages.create.call_args[1]
+        assert (sent["model"], sent["output_config"]) == (mod._get_model_name("anthropic"), {"effort": "low"})
+        sent = openai_client.chat.completions.create.call_args[1]
+        assert (sent["model"], sent["reasoning_effort"]) == (mod._get_model_name("openai"), "low")
