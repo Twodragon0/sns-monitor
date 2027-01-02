@@ -14,6 +14,66 @@ from ..config import Config
 
 logger = logging.getLogger(__name__)
 
+# The dashboard stops waiting for /api/analyze/summarize after 60 seconds.
+# These two limits leave 10 seconds for the local summary and the response.
+_ANALYSIS_SERVICE_SECONDS = 20
+_LLM_SUMMARY_SECONDS = 30
+
+
+# A call that passes its limit is left to end on its own, which a service that
+# keeps sending a little can delay for a long time. Each service gets as many
+# open calls as a gunicorn worker has request threads (docker/Dockerfile.api);
+# past that the step is skipped instead of adding another thread.
+_MAX_OPEN_CALLS = 4
+_analysis_service_slots = threading.BoundedSemaphore(_MAX_OPEN_CALLS)
+_llm_summary_slots = threading.BoundedSemaphore(_MAX_OPEN_CALLS)
+# Summaries allowed to wait on those services at once, per gunicorn worker:
+# one fewer than its request threads.
+_summary_turns = threading.BoundedSemaphore(_MAX_OPEN_CALLS - 1)
+
+
+def _run_with_deadline(fn, seconds, slots):
+    """Return fn(), or raise TimeoutError once `seconds` have passed.
+
+    A network timeout only limits the wait for the next bytes, so a server
+    that keeps sending a little can hold a call open far longer. After the
+    deadline the call is left to finish in a daemon thread, and it keeps its
+    slot until then. Raises RuntimeError without calling fn when no slot is free.
+    """
+    outcome = {}
+    release_lock = threading.Lock()
+
+    def _release_slot():
+        # The worker and a failed start can both get here; release only once.
+        with release_lock:
+            if not outcome.get("released"):
+                outcome["released"] = True
+                slots.release()
+
+    def _target():
+        try:
+            outcome["value"] = fn()
+        except Exception as e:  # handed back to the caller below
+            outcome["error"] = e
+        finally:
+            _release_slot()
+
+    worker = threading.Thread(target=_target, daemon=True)
+    if not slots.acquire(blocking=False):
+        raise RuntimeError("earlier calls are still open")
+    try:
+        worker.start()
+    except BaseException:
+        _release_slot()
+        raise
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TimeoutError(f"no result after {seconds} seconds")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
 # Lazy-loaded platform analyzer (thread-safe initialization)
 _platform_analyzer = None
 _analyzer_lock = threading.Lock()
@@ -227,62 +287,88 @@ def summarize_analysis():
 
     document = "\n".join(lines)
 
-    # Try AI analysis service first, then LLM, then local fallback
-    # 1) AI analysis service
-    mirofish_endpoint = Config.MIROFISH_ENDPOINT
-    try:
-        import requests as req
+    def _external_summary():
+        """Response from the analysis service or the LLM, or None."""
+        # Try AI analysis service first, then LLM, then local fallback
+        # 1) AI analysis service
+        mirofish_endpoint = Config.MIROFISH_ENDPOINT
+        try:
+            import requests as req
 
-        resp = req.post(
-            f"{mirofish_endpoint}/api/report/generate",
-            json={
-                "documents": [{"content": document, "title": title}],
-                "prompt": f"Analyze and summarize this {platform} content in Korean. "
-                "Include: 1) Overall summary 2) Key topics/themes "
-                "3) Sentiment overview 4) Notable findings",
-                "format": "markdown",
-            },
-            timeout=60,
-            verify=Config.MIROFISH_SSL_VERIFY,
-        )
-        if resp.ok:
-            try:
-                report = resp.json()
-            except (ValueError, Exception):
-                logger.warning("MiroFish returned non-JSON for summarize: %s", resp.text[:200])
-                report = {}
-            return jsonify(
-                {
-                    "summary": report.get(
-                        "report", report.get("content", report.get("result", ""))
-                    ),
-                    "source": "mirofish",
-                }
+            def _ask_analysis_service():
+                return req.post(
+                    f"{mirofish_endpoint}/api/report/generate",
+                    json={
+                        "documents": [{"content": document, "title": title}],
+                        "prompt": f"Analyze and summarize this {platform} content in Korean. "
+                        "Include: 1) Overall summary 2) Key topics/themes "
+                        "3) Sentiment overview 4) Notable findings",
+                        "format": "markdown",
+                    },
+                    timeout=(3, _ANALYSIS_SERVICE_SECONDS),
+                    verify=Config.MIROFISH_SSL_VERIFY,
+                )
+
+            resp = _run_with_deadline(
+                _ask_analysis_service, _ANALYSIS_SERVICE_SECONDS, _analysis_service_slots
             )
-        else:
-            logger.warning("AI analysis service returned %s: %s", resp.status_code, resp.text[:200])
-    except Exception as e:
-        logger.warning("AI analysis summarization failed: %s", e)
+            if resp.ok:
+                try:
+                    report = resp.json()
+                except (ValueError, Exception):
+                    logger.warning("MiroFish returned non-JSON for summarize: %s", resp.text[:200])
+                    report = {}
+                return jsonify(
+                    {
+                        "summary": report.get(
+                            "report", report.get("content", report.get("result", ""))
+                        ),
+                        "source": "mirofish",
+                    }
+                )
+            else:
+                logger.warning("AI analysis service returned %s: %s", resp.status_code, resp.text[:200])
+        except Exception as e:
+            logger.warning("AI analysis summarization failed: %s", e)
 
-    # 2) Local LLM (Claude / ChatGPT via API key or OAuth token)
-    try:
-        from ..services.llm_analyzer import summarize_with_llm
+        # 2) Local LLM (Claude / ChatGPT via API key or OAuth token)
+        try:
+            from ..services.llm_analyzer import summarize_with_llm
 
-        def _str_or_none(val):
-            """Return val only if it is a non-empty string, else None."""
-            return val if isinstance(val, str) and val.strip() else None
+            def _str_or_none(val):
+                """Return val only if it is a non-empty string, else None."""
+                return val if isinstance(val, str) and val.strip() else None
 
-        llm_kwargs = {
-            'oauth_token': _str_or_none(session.get('access_token')),
-            'token_provider': _str_or_none(session.get('token_provider')),
-            'session_api_key': _str_or_none(session.get('session_api_key')),
-            'session_api_provider': _str_or_none(session.get('session_api_provider')),
-        }
-        llm_result = summarize_with_llm(document, **llm_kwargs)
-        if llm_result and llm_result.get("summary"):
-            return jsonify(llm_result)
-    except Exception as e:
-        logger.warning("LLM summarization failed: %s", e)
+            llm_kwargs = {
+                'oauth_token': _str_or_none(session.get('access_token')),
+                'token_provider': _str_or_none(session.get('token_provider')),
+                'session_api_key': _str_or_none(session.get('session_api_key')),
+                'session_api_provider': _str_or_none(session.get('session_api_provider')),
+            }
+            llm_result = _run_with_deadline(
+                lambda: summarize_with_llm(document, **llm_kwargs),
+                _LLM_SUMMARY_SECONDS,
+                _llm_summary_slots,
+            )
+            if llm_result and llm_result.get("summary"):
+                return jsonify(llm_result)
+        except Exception as e:
+            logger.warning("LLM summarization failed: %s", e)
+        return None
+
+    # A summary can hold its request thread for 50 seconds. One thread per
+    # worker stays free for everything else, health checks included; a summary
+    # that finds no turn gets the local one at once.
+    summary = None
+    if _summary_turns.acquire(blocking=False):
+        try:
+            summary = _external_summary()
+        finally:
+            _summary_turns.release()
+    else:
+        logger.warning("Summaries in progress use every turn; returning the local summary")
+    if summary is not None:
+        return summary
 
     # Fallback: generate a readable plain-text summary in Korean (no markdown)
     def _fmt_num(v):

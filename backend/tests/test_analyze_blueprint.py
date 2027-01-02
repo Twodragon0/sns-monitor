@@ -337,6 +337,49 @@ class TestSummarizeAnalysis:
         data = resp.get_json()
         assert data["source"] == "mirofish"
         assert "AI generated summary" in data["summary"]
+        assert mock_req.call_args.kwargs["timeout"] == (3, 20)
+
+    def test_summarize_limits_add_up_to_less_than_the_dashboard_wait(self):
+        from app.api import analyze
+
+        # frontend/src/components/Dashboard.jsx waits 60 seconds.
+        assert analyze._ANALYSIS_SERVICE_SECONDS + analyze._LLM_SUMMARY_SECONDS <= 50
+
+    @patch("app.api.analyze._LLM_SUMMARY_SECONDS", 0.2)
+    @patch("app.api.analyze._ANALYSIS_SERVICE_SECONDS", 0.2)
+    @patch("app.api.analyze.Config")
+    def test_summarize_falls_back_when_both_services_keep_the_call_open(self, mock_config, client):
+        """Neither call returns inside its limit; the local summary must not wait for them."""
+        import threading
+        import time
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        release = threading.Event()
+        calls = []
+
+        def _hang(name):
+            def _call(*args, **kwargs):
+                calls.append(name)
+                release.wait(10)
+                return None
+            return _call
+
+        try:
+            with patch("requests.post", side_effect=_hang("service")):
+                with patch("app.services.llm_analyzer.summarize_with_llm", side_effect=_hang("llm")):
+                    started = time.monotonic()
+                    resp = client.post(
+                        "/api/analyze/summarize",
+                        json={"result": {"platform": "youtube", "title": "Test Video"}},
+                    )
+                    elapsed = time.monotonic() - started
+        finally:
+            release.set()
+        assert calls == ["service", "llm"]
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
+        assert 0.4 <= elapsed < 3
 
     @patch("app.api.analyze.Config")
     def test_summarize_llm_success(self, mock_config, client):
@@ -347,6 +390,9 @@ class TestSummarizeAnalysis:
         with patch("requests.post", side_effect=Exception("no mirofish")):
             with patch("app.services.llm_analyzer.summarize_with_llm") as mock_llm:
                 mock_llm.return_value = {"summary": "LLM 요약 결과", "source": "anthropic"}
+                with client.session_transaction() as sess:
+                    sess["session_api_key"] = "sk-session"
+                    sess["session_api_provider"] = "anthropic"
                 resp = client.post(
                     "/api/analyze/summarize",
                     json={
@@ -358,7 +404,13 @@ class TestSummarizeAnalysis:
                 )
         assert resp.status_code == 200
         data = resp.get_json()
-        assert "summary" in data
+        assert data == {"summary": "LLM 요약 결과", "source": "anthropic"}
+        assert mock_llm.call_args.kwargs == {
+            "oauth_token": None,
+            "token_provider": None,
+            "session_api_key": "sk-session",
+            "session_api_provider": "anthropic",
+        }
 
     @patch("app.api.analyze.Config")
     def test_fmt_num_none_returns_zero(self, mock_config, client):
@@ -423,3 +475,180 @@ class TestSummarizeAnalysis:
         data = resp.get_json()
         assert "summary" in data
         assert "수집된 본문" in data["summary"]
+
+
+class TestRunWithDeadline:
+    """Calls left open after their limit must not pile up."""
+
+    def test_open_calls_are_capped_and_slots_come_back(self):
+        import threading
+
+        from app.api.analyze import _run_with_deadline
+
+        slots = threading.BoundedSemaphore(2)
+        release = threading.Event()
+        started = []
+        began = threading.Semaphore(0)
+
+        def _hang():
+            started.append(threading.current_thread())
+            began.release()
+            release.wait(10)
+            return "late"
+
+        try:
+            for _ in range(2):
+                with pytest.raises(TimeoutError):
+                    _run_with_deadline(_hang, 0.05, slots)
+                assert began.acquire(timeout=5)
+            # Both slots are held by calls that are still open: skip, do not start a third.
+            for _ in range(5):
+                with pytest.raises(RuntimeError):
+                    _run_with_deadline(_hang, 0.05, slots)
+            assert len(started) == 2
+            assert all(t.is_alive() for t in started)
+        finally:
+            release.set()
+
+        for t in started:
+            t.join(5)
+        assert not any(t.is_alive() for t in started)
+        # Both slots are back, and no more than both.
+        assert slots.acquire(blocking=False)
+        assert slots.acquire(blocking=False)
+        assert not slots.acquire(blocking=False)
+
+    def test_failed_thread_start_gives_the_slot_back(self):
+        import threading
+
+        from app.api.analyze import _run_with_deadline
+
+        slots = threading.BoundedSemaphore(1)
+        with patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
+            with pytest.raises(RuntimeError):
+                _run_with_deadline(lambda: "ok", 1, slots)
+        assert _run_with_deadline(lambda: "ok", 1, slots) == "ok"
+
+    def test_errors_and_results_pass_through_and_free_the_slot(self):
+        import threading
+
+        from app.api.analyze import _run_with_deadline
+
+        slots = threading.BoundedSemaphore(1)
+
+        def _fail():
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError):
+            _run_with_deadline(_fail, 1, slots)
+        assert _run_with_deadline(lambda: 7, 1, slots) == 7
+
+    @patch("app.api.analyze.Config")
+    def test_summarize_skips_both_services_when_no_slot_is_free(self, mock_config, client):
+        import threading
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        full = threading.BoundedSemaphore(1)
+        full.acquire()
+        with patch("app.api.analyze._analysis_service_slots", full), \
+                patch("app.api.analyze._llm_summary_slots", full), \
+                patch("requests.post") as mock_req, \
+                patch("app.services.llm_analyzer.summarize_with_llm") as mock_llm:
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
+        mock_req.assert_not_called()
+        mock_llm.assert_not_called()
+
+
+class TestSummaryTurns:
+    """A worker keeps one request thread free of waiting summaries."""
+
+    def test_one_turn_fewer_than_request_threads(self):
+        from app.api import analyze
+
+        import re
+        from pathlib import Path
+
+        dockerfile = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.api"
+        if not dockerfile.exists():  # the image ships the backend without docker/
+            pytest.skip("docker/Dockerfile.api is not in this checkout")
+        threads = int(re.search(r'"--threads",\s*"(\d+)"', dockerfile.read_text())[1])
+        held = 0
+        try:
+            while held < threads and analyze._summary_turns.acquire(blocking=False):
+                held += 1
+            assert held == threads - 1
+        finally:
+            for _ in range(held):
+                analyze._summary_turns.release()
+
+    @patch("app.api.analyze.Config")
+    def test_no_turn_returns_local_summary_without_calling_services(self, mock_config, client):
+        import threading
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        taken = threading.BoundedSemaphore(1)
+        taken.acquire()
+        with patch("app.api.analyze._summary_turns", taken), \
+                patch("requests.post") as mock_req, \
+                patch("app.services.llm_analyzer.summarize_with_llm") as mock_llm:
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
+        mock_req.assert_not_called()
+        mock_llm.assert_not_called()
+
+    @patch("app.api.analyze.Config")
+    def test_turn_is_given_back_after_success_and_after_failure(self, mock_config, client):
+        import threading
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        one = threading.BoundedSemaphore(1)
+        ok = MagicMock(ok=True)
+        ok.json.return_value = {"report": "AI generated summary"}
+        with patch("app.api.analyze._summary_turns", one):
+            for side_effect, source in ((None, "mirofish"), (Exception("down"), "local"), (None, "mirofish")):
+                with patch("requests.post", return_value=ok, side_effect=side_effect), \
+                        patch("app.services.llm_analyzer.summarize_with_llm", return_value=None):
+                    resp = client.post(
+                        "/api/analyze/summarize",
+                        json={"result": {"platform": "youtube", "title": "Test Video"}},
+                    )
+                assert resp.get_json()["source"] == source
+        assert one.acquire(blocking=False)
+
+    @patch("app.api.analyze.Config")
+    def test_answer_that_cannot_be_sent_falls_through_to_the_next_step(self, mock_config, client):
+        """A lone surrogate is valid JSON from the service but cannot be encoded as UTF-8."""
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        bad = MagicMock(ok=True)
+        bad.json.return_value = {"report": "\ud800"}
+        with patch("requests.post", return_value=bad), \
+                patch("app.services.llm_analyzer.summarize_with_llm",
+                      return_value={"summary": "LLM 요약", "source": "anthropic"}):
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json() == {"summary": "LLM 요약", "source": "anthropic"}
+        with patch("requests.post", return_value=bad), \
+                patch("app.services.llm_analyzer.summarize_with_llm",
+                      return_value={"summary": "\ud800", "source": "anthropic"}):
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"

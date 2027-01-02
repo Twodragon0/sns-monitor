@@ -359,7 +359,7 @@ GET  /api/analysis/reports/<date>
 | `OPENAI_API_KEY` | 선택 | OpenAI API 키 (로컬 LLM 분석) |
 | `ANTHROPIC_API_KEY` | 선택 | Anthropic API 키 (로컬 LLM 분석) |
 | `LLM_PROVIDER` | 선택 | LLM 제공자 강제 지정: "openai" 또는 "anthropic" |
-| `LLM_MODEL` | 선택 | LLM 모델명 오버라이드 |
+| `LLM_MODEL` | 선택 | LLM 모델명 오버라이드 (기본값: Anthropic `claude-sonnet-5-6`, OpenAI `gpt-6-luna`) |
 | `OPENAI_OAUTH_CLIENT_ID` | 선택 | OpenAI OAuth 클라이언트 ID |
 | `ANTHROPIC_OAUTH_CLIENT_ID` | 선택 | Anthropic OAuth 클라이언트 ID |
 | `AUTH_REQUIRED_FOR_ANALYSIS` | 선택 | AI 분석 엔드포인트 인증 필수화 (기본: false) |

@@ -348,6 +348,7 @@ class TestCliWrappers:
         mock_config.LLM_MODEL = ''
         result = _call_cli_summarize("cli_claude", "prompt")
         assert result["summary"] == "Summary"
+        assert mock_call.call_args.kwargs["timeout"] == 30
 
     @patch('app.services.llm_analyzer._call_cli', return_value=None)
     @patch('app.services.llm_analyzer.Config')
