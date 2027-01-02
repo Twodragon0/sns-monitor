@@ -46,4 +46,3 @@ globs: ["backend/**/*.py", "frontend/**/*.{js,jsx}", "crawlers/**/*.py", "docker
 - K8s: `k8s/` manifests
 - Helm: `helm/` charts
 - Terraform: `terraform/` IaC
-- Chrome extension: `chrome-extension/`
