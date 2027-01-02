@@ -488,9 +488,11 @@ class TestRunWithDeadline:
         slots = threading.BoundedSemaphore(2)
         release = threading.Event()
         started = []
+        began = threading.Semaphore(0)
 
         def _hang():
             started.append(threading.current_thread())
+            began.release()
             release.wait(10)
             return "late"
 
@@ -498,6 +500,7 @@ class TestRunWithDeadline:
             for _ in range(2):
                 with pytest.raises(TimeoutError):
                     _run_with_deadline(_hang, 0.05, slots)
+                assert began.acquire(timeout=5)
             # Both slots are held by calls that are still open: skip, do not start a third.
             for _ in range(5):
                 with pytest.raises(RuntimeError):
@@ -510,6 +513,20 @@ class TestRunWithDeadline:
         for t in started:
             t.join(5)
         assert not any(t.is_alive() for t in started)
+        # Both slots are back, and no more than both.
+        assert slots.acquire(blocking=False)
+        assert slots.acquire(blocking=False)
+        assert not slots.acquire(blocking=False)
+
+    def test_failed_thread_start_gives_the_slot_back(self):
+        import threading
+
+        from app.api.analyze import _run_with_deadline
+
+        slots = threading.BoundedSemaphore(1)
+        with patch("threading.Thread.start", side_effect=RuntimeError("can't start new thread")):
+            with pytest.raises(RuntimeError):
+                _run_with_deadline(lambda: "ok", 1, slots)
         assert _run_with_deadline(lambda: "ok", 1, slots) == "ok"
 
     def test_errors_and_results_pass_through_and_free_the_slot(self):

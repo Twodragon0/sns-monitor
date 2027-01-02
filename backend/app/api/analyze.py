@@ -37,9 +37,15 @@ def _run_with_deadline(fn, seconds, slots):
     deadline the call is left to finish in a daemon thread, and it keeps its
     slot until then. Raises RuntimeError without calling fn when no slot is free.
     """
-    if not slots.acquire(blocking=False):
-        raise RuntimeError("earlier calls are still open")
     outcome = {}
+    release_lock = threading.Lock()
+
+    def _release_slot():
+        # The worker and a failed start can both get here; release only once.
+        with release_lock:
+            if not outcome.get("released"):
+                outcome["released"] = True
+                slots.release()
 
     def _target():
         try:
@@ -47,13 +53,15 @@ def _run_with_deadline(fn, seconds, slots):
         except Exception as e:  # handed back to the caller below
             outcome["error"] = e
         finally:
-            slots.release()
+            _release_slot()
 
     worker = threading.Thread(target=_target, daemon=True)
+    if not slots.acquire(blocking=False):
+        raise RuntimeError("earlier calls are still open")
     try:
         worker.start()
     except BaseException:
-        slots.release()
+        _release_slot()
         raise
     worker.join(seconds)
     if worker.is_alive():
