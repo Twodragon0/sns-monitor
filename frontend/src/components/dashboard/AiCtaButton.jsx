@@ -13,7 +13,7 @@ export function AiCtaButton({ result, onShowError }) {
     try {
       const { data } = await axios.get(`${API_BASE}/api/analysis/status`, { timeout: 5000 });
       if (!data.mirofish_available) {
-        onShowError?.('AI 분석 서비스에 연결할 수 없습니다.\n\n시작 방법:\n1. .env.mirofish 파일에 OPENAI_API_KEY 설정\n2. docker-compose --profile analysis up -d\n3. 페이지 새로고침 후 다시 시도');
+        onShowError?.('AI 분석 서비스에 연결할 수 없습니다.\n\n시작 방법:\n1. .env.mirofish 파일에 LLM_API_KEY 설정\n2. docker-compose --profile analysis up -d\n3. 페이지 새로고침 후 다시 시도');
       }
       const preselect = [];
       if (result.platform === 'youtube' && (result.channel_id || result.channelId)) {
