@@ -337,8 +337,49 @@ class TestSummarizeAnalysis:
         data = resp.get_json()
         assert data["source"] == "mirofish"
         assert "AI generated summary" in data["summary"]
-        # (connect, read): leaves room for the LLM step inside the UI's 60 seconds.
         assert mock_req.call_args.kwargs["timeout"] == (3, 20)
+
+    def test_summarize_limits_add_up_to_less_than_the_dashboard_wait(self):
+        from app.api import analyze
+
+        # frontend/src/components/Dashboard.jsx waits 60 seconds.
+        assert analyze._ANALYSIS_SERVICE_SECONDS + analyze._LLM_SUMMARY_SECONDS <= 50
+
+    @patch("app.api.analyze._LLM_SUMMARY_SECONDS", 0.2)
+    @patch("app.api.analyze._ANALYSIS_SERVICE_SECONDS", 0.2)
+    @patch("app.api.analyze.Config")
+    def test_summarize_falls_back_when_both_services_keep_the_call_open(self, mock_config, client):
+        """Neither call returns inside its limit; the local summary must not wait for them."""
+        import threading
+        import time
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        release = threading.Event()
+        calls = []
+
+        def _hang(name):
+            def _call(*args, **kwargs):
+                calls.append(name)
+                release.wait(10)
+                return None
+            return _call
+
+        try:
+            with patch("requests.post", side_effect=_hang("service")):
+                with patch("app.services.llm_analyzer.summarize_with_llm", side_effect=_hang("llm")):
+                    started = time.monotonic()
+                    resp = client.post(
+                        "/api/analyze/summarize",
+                        json={"result": {"platform": "youtube", "title": "Test Video"}},
+                    )
+                    elapsed = time.monotonic() - started
+        finally:
+            release.set()
+        assert calls == ["service", "llm"]
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
+        assert 0.4 <= elapsed < 3
 
     @patch("app.api.analyze.Config")
     def test_summarize_llm_success(self, mock_config, client):

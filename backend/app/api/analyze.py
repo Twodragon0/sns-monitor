@@ -14,6 +14,37 @@ from ..config import Config
 
 logger = logging.getLogger(__name__)
 
+# The dashboard stops waiting for /api/analyze/summarize after 60 seconds.
+# These two limits leave 10 seconds for the local summary and the response.
+_ANALYSIS_SERVICE_SECONDS = 20
+_LLM_SUMMARY_SECONDS = 30
+
+
+def _run_with_deadline(fn, seconds):
+    """Return fn(), or raise TimeoutError once `seconds` have passed.
+
+    A network timeout only limits the wait for the next bytes, so a server
+    that keeps sending a little can hold a call open far longer. After the
+    deadline the call is left to finish on its own in a daemon thread.
+    """
+    outcome = {}
+
+    def _target():
+        try:
+            outcome["value"] = fn()
+        except Exception as e:  # handed back to the caller below
+            outcome["error"] = e
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TimeoutError(f"no result after {seconds} seconds")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
 # Lazy-loaded platform analyzer (thread-safe initialization)
 _platform_analyzer = None
 _analyzer_lock = threading.Lock()
@@ -233,20 +264,21 @@ def summarize_analysis():
     try:
         import requests as req
 
-        resp = req.post(
-            f"{mirofish_endpoint}/api/report/generate",
-            json={
-                "documents": [{"content": document, "title": title}],
-                "prompt": f"Analyze and summarize this {platform} content in Korean. "
-                "Include: 1) Overall summary 2) Key topics/themes "
-                "3) Sentiment overview 4) Notable findings",
-                "format": "markdown",
-            },
-            # (connect, read). The dashboard waits 60 seconds in total and the
-            # LLM step below may need 30 of them.
-            timeout=(3, 20),
-            verify=Config.MIROFISH_SSL_VERIFY,
-        )
+        def _ask_analysis_service():
+            return req.post(
+                f"{mirofish_endpoint}/api/report/generate",
+                json={
+                    "documents": [{"content": document, "title": title}],
+                    "prompt": f"Analyze and summarize this {platform} content in Korean. "
+                    "Include: 1) Overall summary 2) Key topics/themes "
+                    "3) Sentiment overview 4) Notable findings",
+                    "format": "markdown",
+                },
+                timeout=(3, _ANALYSIS_SERVICE_SECONDS),
+                verify=Config.MIROFISH_SSL_VERIFY,
+            )
+
+        resp = _run_with_deadline(_ask_analysis_service, _ANALYSIS_SERVICE_SECONDS)
         if resp.ok:
             try:
                 report = resp.json()
@@ -280,7 +312,9 @@ def summarize_analysis():
             'session_api_key': _str_or_none(session.get('session_api_key')),
             'session_api_provider': _str_or_none(session.get('session_api_provider')),
         }
-        llm_result = summarize_with_llm(document, **llm_kwargs)
+        llm_result = _run_with_deadline(
+            lambda: summarize_with_llm(document, **llm_kwargs), _LLM_SUMMARY_SECONDS
+        )
         if llm_result and llm_result.get("summary"):
             return jsonify(llm_result)
     except Exception as e:
