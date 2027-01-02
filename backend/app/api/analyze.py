@@ -288,7 +288,7 @@ def summarize_analysis():
     document = "\n".join(lines)
 
     def _external_summary():
-        """Summary from the analysis service or the LLM, or None."""
+        """Response from the analysis service or the LLM, or None."""
         # Try AI analysis service first, then LLM, then local fallback
         # 1) AI analysis service
         mirofish_endpoint = Config.MIROFISH_ENDPOINT
@@ -318,7 +318,7 @@ def summarize_analysis():
                 except (ValueError, Exception):
                     logger.warning("MiroFish returned non-JSON for summarize: %s", resp.text[:200])
                     report = {}
-                return (
+                return jsonify(
                     {
                         "summary": report.get(
                             "report", report.get("content", report.get("result", ""))
@@ -351,7 +351,7 @@ def summarize_analysis():
                 _llm_summary_slots,
             )
             if llm_result and llm_result.get("summary"):
-                return llm_result
+                return jsonify(llm_result)
         except Exception as e:
             logger.warning("LLM summarization failed: %s", e)
         return None
@@ -368,7 +368,7 @@ def summarize_analysis():
     else:
         logger.warning("Summaries in progress use every turn; returning the local summary")
     if summary is not None:
-        return jsonify(summary)
+        return summary
 
     # Fallback: generate a readable plain-text summary in Korean (no markdown)
     def _fmt_num(v):

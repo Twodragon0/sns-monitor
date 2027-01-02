@@ -571,14 +571,20 @@ class TestSummaryTurns:
     def test_one_turn_fewer_than_request_threads(self):
         from app.api import analyze
 
-        # docker/Dockerfile.api starts gunicorn with --threads 4.
-        assert analyze._MAX_OPEN_CALLS - 1 == 3
-        for _ in range(3):
-            assert analyze._summary_turns.acquire(blocking=False)
+        import re
+        from pathlib import Path
+
+        dockerfile = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.api"
+        if not dockerfile.exists():  # the image ships the backend without docker/
+            pytest.skip("docker/Dockerfile.api is not in this checkout")
+        threads = int(re.search(r'"--threads",\s*"(\d+)"', dockerfile.read_text())[1])
+        held = 0
         try:
-            assert not analyze._summary_turns.acquire(blocking=False)
+            while held < threads and analyze._summary_turns.acquire(blocking=False):
+                held += 1
+            assert held == threads - 1
         finally:
-            for _ in range(3):
+            for _ in range(held):
                 analyze._summary_turns.release()
 
     @patch("app.api.analyze.Config")
@@ -620,3 +626,29 @@ class TestSummaryTurns:
                     )
                 assert resp.get_json()["source"] == source
         assert one.acquire(blocking=False)
+
+    @patch("app.api.analyze.Config")
+    def test_answer_that_cannot_be_sent_falls_through_to_the_next_step(self, mock_config, client):
+        """A lone surrogate is valid JSON from the service but cannot be encoded as UTF-8."""
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        bad = MagicMock(ok=True)
+        bad.json.return_value = {"report": "\ud800"}
+        with patch("requests.post", return_value=bad), \
+                patch("app.services.llm_analyzer.summarize_with_llm",
+                      return_value={"summary": "LLM 요약", "source": "anthropic"}):
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json() == {"summary": "LLM 요약", "source": "anthropic"}
+        with patch("requests.post", return_value=bad), \
+                patch("app.services.llm_analyzer.summarize_with_llm",
+                      return_value={"summary": "\ud800", "source": "anthropic"}):
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
