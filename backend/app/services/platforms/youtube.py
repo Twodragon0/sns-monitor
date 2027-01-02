@@ -48,23 +48,13 @@ class YouTubeMixin:
         else:
             raise ValueError("Could not extract video ID or channel handle from URL")
 
-    # YouTube Data API v3 quota costs per endpoint
-    _YT_QUOTA_COSTS = {
-        "/search": 100,
-        "/commentThreads": 1,
-        "/videos": 1,
-        "/channels": 1,
-    }
-
     def _youtube_api_get(self, url, **kwargs):
-        """YouTube API GET with weighted quota tracking."""
-        cost = 1
-        for endpoint, c in self._YT_QUOTA_COSTS.items():
-            if endpoint in url:
-                cost = c
-                break
-        for _ in range(cost):
-            self._rate_incr("youtube")
+        """YouTube API GET with quota tracking.
+
+        Every endpoint used here costs 1. search.list counts against its own daily bucket.
+        https://developers.google.com/youtube/v3/determine_quota_cost
+        """
+        self._rate_incr("youtube_search" if url.endswith("/search") else "youtube")
         return self._session.get(url, **kwargs)
 
     def _analyze_youtube_video(self, video_id, api_key):
@@ -143,7 +133,7 @@ class YouTubeMixin:
         resp = self._youtube_api_get(
             f"{base}/channels",
             params={
-                "part": "snippet,statistics",
+                "part": "snippet,statistics,contentDetails",
                 "forHandle": handle,
                 "key": api_key,
             },
@@ -157,29 +147,37 @@ class YouTubeMixin:
         channel = items[0]
         stats = channel.get("statistics", {})
 
-        # Get recent videos
+        # Get recent videos from the uploads playlist: 1 of 10,000 daily units, while
+        # search.list allows 100 calls a day. The playlist order is not documented and
+        # private or deleted videos stay listed, so filter and sort here.
         videos = []
         try:
             resp = self._youtube_api_get(
-                f"{base}/search",
+                f"{base}/playlistItems",
                 params={
-                    "part": "snippet",
-                    "channelId": channel["id"],
-                    "order": "date",
-                    "maxResults": 10,
-                    "type": "video",
+                    "part": "snippet,contentDetails,status",
+                    "playlistId": channel["contentDetails"]["relatedPlaylists"]["uploads"],
+                    "maxResults": 50,
                     "key": api_key,
                 },
                 timeout=10,
             )
             resp.raise_for_status()
-            for item in resp.json().get("items", []):
+            items = [
+                item
+                for item in resp.json().get("items", [])
+                if item.get("contentDetails", {}).get("videoPublishedAt")
+                and item.get("status", {}).get("privacyStatus") == "public"
+            ]
+            items.sort(key=lambda item: item["contentDetails"]["videoPublishedAt"], reverse=True)
+            for item in items[:10]:
+                snippet = item.get("snippet", {})
                 videos.append(
                     {
-                        "video_id": item["id"].get("videoId", ""),
-                        "title": item["snippet"].get("title", ""),
-                        "published_at": item["snippet"].get("publishedAt", ""),
-                        "thumbnail": item["snippet"]
+                        "video_id": item["contentDetails"].get("videoId", ""),
+                        "title": snippet.get("title", ""),
+                        "published_at": item["contentDetails"]["videoPublishedAt"],
+                        "thumbnail": snippet
                         .get("thumbnails", {})
                         .get("medium", {})
                         .get("url", ""),

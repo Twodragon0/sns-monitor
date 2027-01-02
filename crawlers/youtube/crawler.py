@@ -6,6 +6,7 @@ YouTube Data API v3를 사용하여 특정 키워드의 영상 및 댓글 수집
 import json
 import logging
 import os
+import re
 import sys
 import boto3
 import time
@@ -29,6 +30,8 @@ from optimized_youtube_api import (
     search_videos_optimized,
     get_video_comments_optimized,
     get_videos_batch,
+    get_from_cache,
+    save_to_cache,
     print_api_stats,
     reset_api_stats
 )
@@ -130,6 +133,12 @@ CHANNEL_SEARCH_KEYWORDS = _channel_config.get('channel_search_keywords', {})
 BLOCKED_CHANNEL_IDS = set(_channel_config.get('blocked_channel_ids', []))
 _KEYWORD_FILTERS = _channel_config.get('keyword_filters', {})
 
+# 검색으로 찾은 채널 ID 보관 기간 (검색은 하루 100회뿐이므로 실행마다 다시 찾지 않음)
+CHANNEL_ID_CACHE_TTL = 7 * 24 * 3600
+# 검색해도 못 찾은 채널을 다시 검색하지 않는 기간
+CHANNEL_NOT_FOUND = 'not-found'
+CHANNEL_NOT_FOUND_TTL = 24 * 3600
+
 # API Rate Limiting 설정
 API_REQUEST_DELAY = float(os.environ.get('API_REQUEST_DELAY', '0.5'))  # 기본 0.5초 딜레이
 MAX_RETRIES = int(os.environ.get('MAX_RETRIES', '3'))  # 최대 재시도 횟수
@@ -154,7 +163,7 @@ def get_youtube_api_key():
         logger.error("Error getting YouTube API key: %s", e)
         raise
 
-def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BACKOFF_BASE):
+def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BACKOFF_BASE, api_name=None):
     """
     YouTube API 호출을 재시도 로직과 함께 실행
     
@@ -162,6 +171,7 @@ def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BAC
         api_call: 실행할 API 호출 함수 (callable)
         max_retries: 최대 재시도 횟수
         backoff_base: 지수 백오프 베이스
+        api_name: 지정하면 요청마다 (실패 포함) 쿼터 통계에 기록
     
     Returns:
         API 응답 결과
@@ -179,8 +189,9 @@ def execute_with_retry(api_call, max_retries=MAX_RETRIES, backoff_base=RETRY_BAC
                 # 첫 요청 전에도 기본 딜레이 적용
                 time.sleep(API_REQUEST_DELAY)
             
-            result = api_call()
-            return result
+            if api_name:
+                _yt_api.record_api_call(api_name)
+            return api_call()
             
         except HttpError as e:
             last_exception = e
@@ -297,7 +308,7 @@ def search_videos(youtube, keyword, max_results=10, regions=None, channel_id_fil
                         params['channelId'] = channel_id_filter
                     return youtube.search().list(**params).execute()
                 
-                search_response = execute_with_retry(search_api_call)
+                search_response = execute_with_retry(search_api_call, api_name='search')
                 if not search_response:
                     continue
                 
@@ -430,77 +441,90 @@ def get_channel_id_from_handle(youtube, channel_handle):
             forHandle=handle
         ).execute()
 
-        channels_response = execute_with_retry(get_channel_by_handle_api_call)
+        channels_response = execute_with_retry(get_channel_by_handle_api_call, api_name='channels')
         if channels_response and channels_response.get('items'):
             channel_id = channels_response['items'][0]['id']
             logger.info("Found channel ID via forHandle for %s: %s", original_handle, channel_id)
             return channel_id
 
-        # 3. 한국어 이름으로 검색 시도 (VTuber 채널용)
+        # 3. 이전 실행에서 검색으로 찾은 ID 재사용 (이름·키워드 설정이 바뀌면 키가 달라져 다시 검색)
         korean_name = CHANNEL_KOREAN_NAMES.get(original_handle)
-        if korean_name:
-            def search_korean_name_api_call():
-                return youtube.search().list(
-                q=korean_name,
-                part='snippet',
-                type='channel',
-                maxResults=5
-            ).execute()
-
-            search_response = execute_with_retry(search_korean_name_api_call)
-            if search_response and search_response.get('items'):
-                # 한국어 이름이 포함된 채널 찾기
-                for item in search_response['items']:
-                    title = item['snippet']['title']
-                    if korean_name in title or handle.lower() in title.lower():
-                        channel_id = item['snippet']['channelId']
-                        logger.info("Found channel ID via Korean name search for %s: %s (%s)", original_handle, channel_id, title)
-                        return channel_id
-
-        # 4. 추가 검색 키워드로 검색 시도
         additional_keywords = CHANNEL_SEARCH_KEYWORDS.get(original_handle, [])
-        for search_keyword in additional_keywords:
-            def search_additional_api_call():
-                return youtube.search().list(
-                q=search_keyword,
-                part='snippet',
-                type='channel',
-                maxResults=5
-            ).execute()
+        cache_params = {
+            'channel_id_for': handle.lower(),
+            'korean_name': korean_name,
+            'keywords': additional_keywords,
+        }
+        saved_id = get_from_cache('search', cache_params)
+        if saved_id == CHANNEL_NOT_FOUND:
+            logger.info("Skipping search for %s: not found within the last day", original_handle)
+            return None
+        if isinstance(saved_id, str) and saved_id and saved_id not in BLOCKED_CHANNEL_IDS:
+            logger.info("Using saved channel ID for %s: %s", original_handle, saved_id)
+            return saved_id
 
-            search_response = execute_with_retry(search_additional_api_call)
-            if search_response and search_response.get('items'):
-                for item in search_response['items']:
-                    title = item['snippet']['title'].lower()
-                    # 핸들명이나 한국어 이름이 포함된 채널 찾기
-                    if handle.lower() in title or (korean_name and korean_name in item['snippet']['title']):
-                        channel_id = item['snippet']['channelId']
-                        logger.info("Found channel ID via additional keyword '%s' for %s: %s (%s)", search_keyword, original_handle, channel_id, item['snippet']['title'])
-                        return channel_id
-
-        # 5. 영문 핸들로 일반 검색
-        def search_channel_api_call():
-            return youtube.search().list(
-            q=handle,
-            part='snippet',
-            type='channel',
-            maxResults=1
-        ).execute()
-
-        search_response = execute_with_retry(search_channel_api_call)
-        if search_response and search_response.get('items'):
-            channel_id = search_response['items'][0]['snippet']['channelId']
-            # 차단된 채널 ID 확인
-            if channel_id in BLOCKED_CHANNEL_IDS:
-                logger.warning("Blocked channel ID detected for %s: %s - skipping", original_handle, channel_id)
-                return None
-            logger.info("Found channel ID via general search for %s: %s", original_handle, channel_id)
-            return channel_id
-
-        return None
+        # 4. 검색으로 찾고 결과를 저장 (핸들 조회나 검색이 응답하지 않았으면 못 찾음으로 저장하지 않음)
+        channel_id = _search_channel_id(youtube, original_handle, handle, korean_name, additional_keywords)
+        if channel_id:
+            save_to_cache('search', cache_params, channel_id, ttl=CHANNEL_ID_CACHE_TTL)
+        elif channels_response is not None:
+            save_to_cache('search', cache_params, CHANNEL_NOT_FOUND, ttl=CHANNEL_NOT_FOUND_TTL)
+        return channel_id
     except Exception as e:
         logger.error("Error getting channel ID for %s: %s", channel_handle, e)
         return None
+
+def _normalize_name(text):
+    """이름 비교용: 대소문자, 공백, 기호를 무시 (@example-creator-1 == Example Creator 1)"""
+    return re.sub(r'[\W_]+', '', text).casefold()
+
+def _title_matches(title, name):
+    """제목에 정규화한 이름이 들어 있는지. 글자 사이 공백과 기호는 무시하고, creator7은 creator70과 맞지 않는다."""
+    before = r'(?<!\d)' if name[0].isdigit() else ''
+    after = r'(?!\d)' if name[-1].isdigit() else ''
+    pattern = r'[\W_]*'.join(map(re.escape, name))
+    return re.search(before + pattern + after, title.casefold()) is not None
+
+def _search_channel_id(youtube, original_handle, handle, korean_name, additional_keywords):
+    """
+    검색 API로 채널 ID 찾기 (호출마다 하루 100회 검색 한도를 사용)
+
+    한국어 이름, 추가 키워드, 핸들 순으로 검색하고, 제목에 핸들이나 한국어 이름이 든 채널만 사용한다.
+    제목이 다른 채널은 channel_config.json의 channel_id_override에 등록해야 한다.
+    모든 검색이 응답했는데 없으면 None을 반환하고, 응답이 없는 검색이 있었으면 예외를 낸다.
+    """
+    unanswered = False
+    names = [n for n in (_normalize_name(handle), _normalize_name(korean_name or '')) if n]
+    queries = [q for q in (korean_name, *additional_keywords, handle) if q]
+    for query in dict.fromkeys(queries):
+        def search_channel_api_call(query=query):
+            return youtube.search().list(
+                q=query,
+                part='snippet',
+                type='channel',
+                maxResults=5
+            ).execute()
+
+        search_response = execute_with_retry(search_channel_api_call, api_name='search')
+        if search_response is None:
+            unanswered = True
+            continue
+        matches = [
+            item['snippet'] for item in search_response.get('items', [])
+            if any(_title_matches(item['snippet']['title'], name) for name in names)
+        ]
+        # 제목이 이름과 똑같은 채널을 팬 채널 등보다 먼저 사용
+        matches.sort(key=lambda snippet: _normalize_name(snippet['title']) not in names)
+        for snippet in matches:
+            channel_id = snippet.get('channelId')
+            if channel_id and channel_id not in BLOCKED_CHANNEL_IDS:
+                logger.info("Found channel ID via search '%s' for %s: %s (%s)", query, original_handle, channel_id, snippet['title'])
+                return channel_id
+
+    if unanswered:
+        raise RuntimeError("a channel search got no answer")
+    logger.warning("No channel title matches %s; add it to channel_id_override if the title differs", original_handle)
+    return None
 
 def get_channel_videos(youtube, channel_id, max_results=10):
     """특정 채널의 최근 영상 가져오기"""
@@ -512,7 +536,7 @@ def get_channel_videos(youtube, channel_id, max_results=10):
             id=channel_id
         ).execute()
 
-        channel_response = execute_with_retry(get_channel_details_api_call)
+        channel_response = execute_with_retry(get_channel_details_api_call, api_name='channels')
         if not channel_response or not channel_response.get('items'):
             logger.warning("Channel not found: %s", channel_id)
             return []
@@ -538,7 +562,7 @@ def get_channel_videos(youtube, channel_id, max_results=10):
             def execute_playlist_request():
                 return request.execute()
             
-            response = execute_with_retry(execute_playlist_request)
+            response = execute_with_retry(execute_playlist_request, api_name='playlistItems')
             if not response:
                 break
             
@@ -715,7 +739,7 @@ def get_video_comments(youtube, video_id, max_results=100, analyze_vtubers=False
             def execute_comment_request():
                 return request.execute()
             
-            response = execute_with_retry(execute_comment_request)
+            response = execute_with_retry(execute_comment_request, api_name='commentThreads')
             if not response:
                 break
 
@@ -818,7 +842,7 @@ def analyze_channel(youtube, channel_handle, max_videos=10, max_comments_per_vid
             id=channel_id
         ).execute()
         
-        channel_info = execute_with_retry(get_channel_info_api_call)
+        channel_info = execute_with_retry(get_channel_info_api_call, api_name='channels')
         if not channel_info or not channel_info.get('items'):
             return {'error': 'Channel not found', 'channel_id': channel_id}
         
@@ -1273,18 +1297,17 @@ def lambda_handler(event, context):
         r.get('total_comments', 0) or r.get('comments_collected', 0)
         for r in results
     )
-    total_quota_used = sum(
-        stats['quota'] for stats in _yt_api.api_stats.values()
-    )
+    search_quota_used, other_quota_used = _yt_api.get_quota_used()
     error_count = sum(1 for r in results if 'error' in r)
 
     logger.info(
-        "=== Crawl Summary | duration=%.1fs channels=%d videos=%d comments=%d quota=%d errors=%d ===",
+        "=== Crawl Summary | duration=%.1fs channels=%d videos=%d comments=%d search_quota=%d quota=%d errors=%d ===",
         crawl_duration_sec,
         total_channels_processed,
         total_videos_found,
         total_comments_collected,
-        total_quota_used,
+        search_quota_used,
+        other_quota_used,
         error_count,
     )
     if error_count:

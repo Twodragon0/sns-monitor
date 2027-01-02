@@ -2,7 +2,7 @@
 YouTube API v3 최적화 모듈
 - Redis 캐싱으로 중복 요청 방지
 - 배치 처리로 API 호출 최소화
-- Search API 사용 최소화 (100 quota → Channels/Videos API 1 quota)
+- Search API 사용 최소화 (하루 100회 별도 한도 → Channels/Videos API는 하루 10,000 단위)
 - Exponential backoff with jitter
 - 쿼터 관리 및 우선순위 설정
 """
@@ -14,6 +14,7 @@ import time
 import random
 import hashlib
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from googleapiclient.errors import HttpError
 
 logger = logging.getLogger(__name__)
@@ -50,14 +51,22 @@ api_stats = {
     'playlistItems': {'calls': 0, 'quota': 0, 'errors': 0, 'cache_hits': 0}
 }
 
-# 쿼터 코스트 (YouTube API v3 공식 문서 기준)
+# 쿼터 코스트 (https://developers.google.com/youtube/v3/determine_quota_cost)
+# search는 하루 100회의 별도 한도를 쓰고, 나머지는 합산해 하루 10,000 단위를 쓴다.
 QUOTA_COSTS = {
-    'search': 100,
+    'search': 1,
     'videos': 1,
     'channels': 1,
     'commentThreads': 1,
     'playlistItems': 1
 }
+
+# 하루 사용량은 백엔드(backend/app/services/rate_limiter.py)와 같은 Redis 키에 합산한다.
+# 두 곳이 같은 API 키의 한도를 나눠 쓴다. YouTube 한도는 태평양 시간 자정에 초기화된다.
+DAILY_COUNT_KEY = "sns:{service}:count:{day}"
+DAILY_COUNT_TTL = 90000  # 25시간
+_unsent_usage = {}  # Redis 오류로 더하지 못한 사용량 (날짜가 든 키별). 같은 날 다음 성공 때 함께 더한다.
+PACIFIC = ZoneInfo("America/Los_Angeles")
 
 # 캐시 TTL (초)
 CACHE_TTL = {
@@ -94,14 +103,15 @@ def get_from_cache(api_name, params):
         logger.warning("Cache read error: %s", e)
         return None
 
-def save_to_cache(api_name, params, data):
-    """캐시에 데이터 저장"""
+def save_to_cache(api_name, params, data, ttl=None):
+    """캐시에 데이터 저장 (ttl을 생략하면 CACHE_TTL 사용)"""
     if not REDIS_AVAILABLE:
         return
 
     try:
         cache_key = get_cache_key(api_name, params)
-        ttl = CACHE_TTL.get(api_name, 1800)
+        if ttl is None:
+            ttl = CACHE_TTL.get(api_name, 1800)
         redis_client.setex(
             cache_key,
             ttl,
@@ -109,6 +119,64 @@ def save_to_cache(api_name, params, data):
         )
     except Exception as e:
         logger.warning("Cache write error: %s", e)
+
+def _int_env(name, default):
+    """정수 환경 변수. 비었거나 숫자가 아니면 기본값 (성공한 호출이 재시도되지 않도록 예외를 내지 않음)"""
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+def get_quota_used():
+    """(search 호출 수, 나머지 API가 쓴 단위 합계)를 반환"""
+    other = sum(s['quota'] for name, s in api_stats.items() if name != 'search')
+    return api_stats['search']['quota'], other
+
+def _add_daily_usage(api_name, cost):
+    """백엔드와 함께 쓰는 하루 사용량에 더하고 합계를 반환. Redis를 쓸 수 없으면 None"""
+    if not REDIS_AVAILABLE:
+        return None
+
+    service = 'youtube_search' if api_name == 'search' else 'youtube'
+    key = DAILY_COUNT_KEY.format(service=service, day=datetime.now(PACIFIC).strftime('%Y-%m-%d'))
+    cost += _unsent_usage.pop(key, 0)
+    try:
+        pipe = redis_client.pipeline()
+        pipe.incrby(key, cost)
+        pipe.expire(key, DAILY_COUNT_TTL)
+        return int(pipe.execute()[0])
+    except Exception as e:
+        _unsent_usage[key] = cost
+        logger.warning("Daily quota count failed, using this run's count: %s", e)
+        return None
+
+def record_api_call(api_name):
+    """
+    요청을 통계와 하루 사용량에 더하고, 해당 한도의 경고 기준에 이르면 경고
+
+    실패한 요청도 한도를 쓰므로 요청을 보내기 직전에 호출한다.
+    """
+    cost = QUOTA_COSTS.get(api_name, 1)
+    api_stats[api_name]['calls'] += 1
+    api_stats[api_name]['quota'] += cost
+
+    search_used, other_used = get_quota_used()
+    daily_used = _add_daily_usage(api_name, cost)
+    if api_name == 'search':
+        used = search_used
+        limit = _int_env('YOUTUBE_SEARCH_DAILY_LIMIT', 100)
+        threshold = _int_env('YOUTUBE_SEARCH_WARN_THRESHOLD', 80)
+    else:
+        used = other_used
+        limit = _int_env('YOUTUBE_DAILY_QUOTA_LIMIT', 10000)
+        threshold = _int_env('YOUTUBE_QUOTA_WARN_THRESHOLD', 8000)
+    if daily_used is not None:
+        used = daily_used
+    if used >= threshold:
+        logger.warning(
+            "Approaching daily %s quota limit: %d / %d used. Last call: api=%s",
+            'search' if api_name == 'search' else 'unit', used, limit, api_name,
+        )
 
 def execute_with_retry_and_cache(api_call, api_name, params, max_retries=3, backoff_base=2.0):
     """
@@ -145,25 +213,11 @@ def execute_with_retry_and_cache(api_call, api_name, params, max_retries=3, back
                 jitter = random.uniform(0, 0.2)
                 time.sleep(base_delay + jitter)
 
+            # 통계 업데이트 (실패해도 한도를 쓰므로 호출 전에 기록)
+            record_api_call(api_name)
+
             # API 호출 실행
             result = api_call()
-
-            # 통계 업데이트
-            api_stats[api_name]['calls'] += 1
-            api_stats[api_name]['quota'] += QUOTA_COSTS.get(api_name, 1)
-
-            # Warn when approaching the daily quota limit (10,000 units)
-            DAILY_QUOTA_LIMIT = int(os.environ.get('YOUTUBE_DAILY_QUOTA_LIMIT', '10000'))
-            QUOTA_WARN_THRESHOLD = int(os.environ.get('YOUTUBE_QUOTA_WARN_THRESHOLD', '8000'))
-            total_quota_so_far = sum(s['quota'] for s in api_stats.values())
-            if total_quota_so_far >= QUOTA_WARN_THRESHOLD:
-                logger.warning(
-                    "Approaching daily quota limit: %d / %d units used (%.1f%%). "
-                    "Last call: api=%s cost=%d",
-                    total_quota_so_far, DAILY_QUOTA_LIMIT,
-                    total_quota_so_far / DAILY_QUOTA_LIMIT * 100,
-                    api_name, QUOTA_COSTS.get(api_name, 1),
-                )
 
             # 캐시에 저장
             save_to_cache(api_name, params, result)
@@ -427,7 +481,7 @@ def search_videos_optimized(youtube, keyword, max_results=10, channel_id=None, p
                 filtered_videos.sort(key=lambda x: x['view_count'], reverse=True)
                 filtered_videos = filtered_videos[:top_n_by_views]
 
-            logger.info("Found %d videos matching '%s' (quota saved: ~%d)", len(filtered_videos), keyword, 100 - 1 - 1)
+            logger.info("Found %d videos matching '%s' without Search API", len(filtered_videos), keyword)
             return filtered_videos[:max_results]
 
         except Exception as e:
@@ -435,7 +489,7 @@ def search_videos_optimized(youtube, keyword, max_results=10, channel_id=None, p
             logger.info("Falling back to Search API...")
 
     # Search API 사용 (마지막 수단)
-    logger.warning("Using Search API for '%s' (quota: 100)", keyword)
+    logger.warning("Using Search API for '%s' (daily search quota)", keyword)
 
     search_params = {
         'q': f'"{keyword}"',
@@ -656,7 +710,6 @@ def print_api_stats():
     logger.info("=" * 60)
 
     total_calls = 0
-    total_quota = 0
     total_errors = 0
     total_cache_hits = 0
 
@@ -669,13 +722,13 @@ def print_api_stats():
                 logger.info("  Error Rate: %.2f%%", error_rate)
 
             total_calls += stats['calls']
-            total_quota += stats['quota']
             total_errors += stats['errors']
             total_cache_hits += stats['cache_hits']
 
     logger.info("-" * 60)
-    logger.info("Total API Calls: %d, Cache Hits: %d, Quota Used: %d, Errors: %d",
-                total_calls, total_cache_hits, total_quota, total_errors)
+    search_used, other_used = get_quota_used()
+    logger.info("Total API Calls: %d, Cache Hits: %d, Search Quota: %d, Other Quota: %d, Errors: %d",
+                total_calls, total_cache_hits, search_used, other_used, total_errors)
 
     if total_calls > 0:
         overall_error_rate = (total_errors / total_calls) * 100

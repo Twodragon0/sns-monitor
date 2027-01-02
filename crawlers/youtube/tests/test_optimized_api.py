@@ -19,7 +19,9 @@ import json
 import os
 import sys
 import importlib
+import importlib.util
 import unittest
+from datetime import datetime
 from unittest.mock import MagicMock, patch, call
 
 # ---------------------------------------------------------------------------
@@ -172,6 +174,10 @@ class TestCacheWithRedisAvailable(unittest.TestCase):
         # args: (key, ttl, json_string)
         self.assertEqual(args[1], yt_api.CACHE_TTL["commentThreads"])
 
+    def test_save_to_cache_uses_explicit_ttl(self):
+        yt_api.save_to_cache("search", {"channel_id_for": "x"}, "UCx", ttl=604800)
+        self.assertEqual(self._mock_redis.setex.call_args[0][1], 604800)
+
     def test_get_from_cache_returns_none_on_redis_exception(self):
         self._mock_redis.get.side_effect = Exception("redis down")
         result = yt_api.get_from_cache("search", {"q": "x"})
@@ -261,8 +267,8 @@ class TestExecuteWithRetryAndCache(unittest.TestCase):
     @patch("time.sleep")
     def test_logs_quota_warning_when_threshold_exceeded(self, mock_sleep):
         _reset()
-        # Push search quota just past the threshold (default 8000)
-        yt_api.api_stats["search"]["quota"] = 7999
+        # Push the shared quota to just below the threshold (default 8000)
+        yt_api.api_stats["channels"]["quota"] = 7999
 
         mock_api = MagicMock(return_value={"items": []})
         with patch.object(yt_api.logger, "warning") as mock_warn:
@@ -271,6 +277,28 @@ class TestExecuteWithRetryAndCache(unittest.TestCase):
         # Warning was emitted at least once mentioning quota
         warned = any("quota" in str(c).lower() for c in mock_warn.call_args_list)
         self.assertTrue(warned, "Expected a quota warning log")
+
+    @patch("time.sleep")
+    def test_search_and_other_quota_warn_separately(self, mock_sleep):
+        yt_api.api_stats["search"]["quota"] = 78
+        with patch.object(yt_api.logger, "warning") as mock_warn:
+            self._call(MagicMock(return_value={}), api_name="search")
+            mock_warn.assert_not_called()
+            self._call(MagicMock(return_value={}), api_name="search")
+            self.assertEqual(mock_warn.call_args.args[1:4], ("search", 80, 100))
+            mock_warn.reset_mock()
+            self._call(MagicMock(return_value={}), api_name="videos")
+            mock_warn.assert_not_called()
+        self.assertEqual(yt_api.get_quota_used(), (80, 1))
+
+    @patch("time.sleep")
+    def test_invalid_quota_setting_does_not_repeat_a_successful_call(self, mock_sleep):
+        for value in ("", "abc"):
+            for api_name, env in (("search", "YOUTUBE_SEARCH_WARN_THRESHOLD"), ("videos", "YOUTUBE_QUOTA_WARN_THRESHOLD")):
+                with self.subTest(value=value, env=env), patch.dict(os.environ, {env: value}):
+                    api = MagicMock(return_value={"items": []})
+                    self._call(api, api_name=api_name, max_retries=3)
+                    api.assert_called_once()
 
     # --- 403 quota exceeded ---
 
@@ -400,8 +428,8 @@ class TestExecuteWithRetryAndCache(unittest.TestCase):
 class TestQuotaCosts(unittest.TestCase):
     """QUOTA_COSTS dict matches the documented YouTube API v3 values."""
 
-    def test_search_costs_100_quota_units(self):
-        self.assertEqual(yt_api.QUOTA_COSTS["search"], 100)
+    def test_search_costs_1_call_of_its_own_bucket(self):
+        self.assertEqual(yt_api.QUOTA_COSTS["search"], 1)
 
     def test_videos_costs_1_quota_unit(self):
         self.assertEqual(yt_api.QUOTA_COSTS["videos"], 1)
@@ -414,6 +442,114 @@ class TestQuotaCosts(unittest.TestCase):
 
     def test_playlist_items_costs_1_quota_unit(self):
         self.assertEqual(yt_api.QUOTA_COSTS["playlistItems"], 1)
+
+
+class _FakeRedis:
+    """Just enough Redis for the daily counters."""
+
+    def __init__(self):
+        self.data, self.ttl, self._last = {}, {}, []
+
+    def pipeline(self):
+        self._last = []
+        return self
+
+    def incrby(self, key, amount):
+        self.data[key] = self.data.get(key, 0) + amount
+        self._last.append(self.data[key])
+
+    def incr(self, key):
+        self.incrby(key, 1)
+
+    def expire(self, key, ttl):
+        self.ttl[key] = ttl
+        self._last.append(True)
+
+    def execute(self):
+        return self._last
+
+    def get(self, key):
+        return self.data.get(key)
+
+
+def _load_backend_limiter():
+    """The backend's real limiter; the module only needs the standard library."""
+    path = os.path.join(_YOUTUBE_DIR, "..", "..", "backend", "app", "services", "rate_limiter.py")
+    spec = importlib.util.spec_from_file_location("backend_rate_limiter", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.RateLimiterService
+
+
+class TestDailyUsageSharedWithBackend(unittest.TestCase):
+    """The crawler and the backend spend one API key's quota, so they share the daily counters."""
+
+    def setUp(self):
+        _reset()
+        self.redis = _FakeRedis()
+        self.backend = _load_backend_limiter()(self.redis)
+        for name, value in (("REDIS_AVAILABLE", True), ("redis_client", self.redis), ("_unsent_usage", {})):
+            patcher = patch.object(yt_api, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_crawler_calls_appear_in_backend_counts(self):
+        yt_api.record_api_call("search")
+        yt_api.record_api_call("videos")
+        yt_api.record_api_call("channels")
+        self.assertEqual(self.backend.get("youtube_search"), 1)
+        self.assertEqual(self.backend.get("youtube"), 2)
+        limits = self.backend._API_LIMITS
+        self.assertEqual(set(self.redis.ttl.values()), {limits["youtube"]["ttl"]})
+        self.assertEqual(limits["youtube"]["ttl"], limits["youtube_search"]["ttl"])
+
+    def test_warning_counts_backend_and_earlier_runs(self):
+        for _ in range(40):
+            self.backend.increment("youtube_search")
+        for _ in range(39):
+            yt_api.record_api_call("search")
+        yt_api.reset_api_stats()  # next crawler run
+        with patch.object(yt_api.logger, "warning") as warn:
+            yt_api.record_api_call("search")
+        self.assertEqual(warn.call_args.args[1:4], ("search", 80, 100))
+        self.assertEqual(yt_api.get_quota_used(), (1, 0))
+
+    @patch("time.sleep")
+    def test_failed_request_is_counted(self, mock_sleep):
+        with self.assertRaises(HttpError):
+            yt_api.execute_with_retry_and_cache(
+                MagicMock(side_effect=_make_http_error(400, "badRequest")), "search", {"q": "x"}
+            )
+        self.assertEqual(self.backend.get("youtube_search"), 1)
+
+    def test_redis_failure_falls_back_to_this_run(self):
+        with patch.object(self.redis, "pipeline", side_effect=Exception("down")), \
+                patch.object(yt_api.logger, "warning") as warn:
+            yt_api.api_stats["search"]["quota"] = 79
+            yt_api.record_api_call("search")
+        self.assertEqual(warn.call_args.args[1:4], ("search", 80, 100))
+
+    def test_calls_missed_during_redis_failure_are_added_later(self):
+        for _ in range(77):
+            self.backend.increment("youtube_search")
+        with patch.object(self.redis, "pipeline", side_effect=Exception("down")):
+            yt_api.record_api_call("search")
+            yt_api.record_api_call("search")
+        with patch.object(yt_api.logger, "warning") as warn:
+            yt_api.record_api_call("search")
+            self.assertEqual(warn.call_args.args[1:4], ("search", 80, 100))
+            yt_api.record_api_call("search")
+        self.assertEqual(self.backend.get("youtube_search"), 81)
+
+    def test_missed_calls_do_not_move_to_the_next_day(self):
+        with patch.object(yt_api, "datetime") as clock:
+            clock.now.return_value = datetime(2027, 1, 1, 23, 59)
+            with patch.object(self.redis, "pipeline", side_effect=Exception("down")):
+                yt_api.record_api_call("search")
+            clock.now.return_value = datetime(2027, 1, 2, 0, 1)
+            yt_api.record_api_call("search")
+            clock.now.assert_called_with(yt_api.PACIFIC)
+        self.assertEqual(self.redis.data, {"sns:youtube_search:count:2027-01-02": 1})
 
 
 class TestDetectCommentCountry(unittest.TestCase):
