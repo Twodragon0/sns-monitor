@@ -31,6 +31,11 @@ _DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 # Both defaults reason before answering, and reasoning tokens count toward this
 # limit, so it is much larger than the answers themselves.
 _LLM_MAX_OUTPUT_TOKENS = 16000
+# The dashboard stops waiting for /api/analyze/summarize after 60 seconds, and
+# the analysis service may already have used 20 of them, so a summary that is
+# not back in 30 seconds is dropped for the local one. No SDK retries: each
+# retry would wait this long again.
+_SUMMARIZE_TIMEOUT_SECONDS = 30
 
 # Session-input API key shape requirements (defense-in-depth — the same
 # pattern is enforced at the /api/auth/apikey ingress, but providers should
@@ -197,8 +202,14 @@ def _build_cli_env(tool_name: str) -> dict[str, str]:
     return env
 
 
-def _call_cli(tool_name: str, prompt: str, timeout: int = 120) -> Optional[str]:
-    """Call an AI tool via CLI binary or Python SDK."""
+def _call_cli(
+    tool_name: str, prompt: str, timeout: Optional[int] = None
+) -> Optional[str]:
+    """Call an AI tool via CLI binary or Python SDK.
+
+    timeout: seconds to wait. None keeps the defaults: 120 for a CLI binary,
+    the SDK's own timeout and retries for an SDK call.
+    """
     tools = _detect_cli_tools()
 
     # Sanitize: strip control chars that could confuse CLI tools
@@ -207,14 +218,16 @@ def _call_cli(tool_name: str, prompt: str, timeout: int = 120) -> Optional[str]:
 
     # SDK-based tools: use Python packages directly (no subprocess needed)
     if tool_name in ("claude_sdk", "claude") and "claude_sdk" in tools:
-        return _call_sdk_anthropic(prompt)
+        return _call_sdk_anthropic(prompt, timeout=timeout)
     if tool_name in ("openai_sdk", "openai", "opencode") and "openai_sdk" in tools:
-        return _call_sdk_openai(prompt)
+        return _call_sdk_openai(prompt, timeout=timeout)
 
     # CLI binary-based tools
     tool_path = tools.get(tool_name)
     if not tool_path or tool_path.startswith("python:"):
         return None
+    if timeout is None:
+        timeout = 120
 
     try:
         # Write prompt to a temp file so it never appears in /proc/<pid>/cmdline
@@ -296,12 +309,21 @@ def _openai_text(response) -> str:
     return text
 
 
-def _call_sdk_anthropic(prompt: str) -> Optional[str]:
+def _sdk_client_options(timeout: Optional[int]) -> dict:
+    """Client options for a call that must give up after `timeout` seconds."""
+    if timeout is None:
+        return {}
+    # A retry would wait `timeout` seconds again.
+    return {"timeout": timeout, "max_retries": 0}
+
+
+def _call_sdk_anthropic(prompt: str, timeout: Optional[int] = None) -> Optional[str]:
     """Call Anthropic SDK directly (Docker-internal, uses ANTHROPIC_API_KEY env)."""
     try:
         import anthropic
 
-        client = anthropic.Anthropic()  # uses ANTHROPIC_API_KEY env
+        # uses ANTHROPIC_API_KEY env
+        client = anthropic.Anthropic(**_sdk_client_options(timeout))
         model = Config.LLM_MODEL or _DEFAULT_ANTHROPIC_MODEL
         response = client.messages.create(
             model=model,
@@ -314,12 +336,13 @@ def _call_sdk_anthropic(prompt: str) -> Optional[str]:
         return None
 
 
-def _call_sdk_openai(prompt: str) -> Optional[str]:
+def _call_sdk_openai(prompt: str, timeout: Optional[int] = None) -> Optional[str]:
     """Call OpenAI SDK directly (Docker-internal, uses OPENAI_API_KEY env)."""
     try:
         from openai import OpenAI
 
-        client = OpenAI()  # uses OPENAI_API_KEY env
+        # uses OPENAI_API_KEY env
+        client = OpenAI(**_sdk_client_options(timeout))
         model = Config.LLM_MODEL or _DEFAULT_OPENAI_MODEL
         response = client.chat.completions.create(
             model=model,
@@ -667,7 +690,11 @@ def _call_summarize_anthropic(
     """Summarize with Anthropic."""
     import anthropic
 
-    client = anthropic.Anthropic(api_key=api_key or Config.ANTHROPIC_API_KEY)
+    client = anthropic.Anthropic(
+        api_key=api_key or Config.ANTHROPIC_API_KEY,
+        timeout=_SUMMARIZE_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
     response = client.messages.create(
         model=model,
         system=_SUMMARIZE_PROMPT,
@@ -684,7 +711,11 @@ def _call_summarize_openai(
     """Summarize with OpenAI."""
     from openai import OpenAI
 
-    client = OpenAI(api_key=api_key or Config.OPENAI_API_KEY)
+    client = OpenAI(
+        api_key=api_key or Config.OPENAI_API_KEY,
+        timeout=_SUMMARIZE_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
     response = client.chat.completions.create(
         model=model,
         messages=[
@@ -801,7 +832,7 @@ def _call_cli_summarize(provider: str, user_prompt: str) -> dict:
     model = _get_model_name(provider)
     full_prompt = f"{_SUMMARIZE_PROMPT}\n\n{user_prompt}"
 
-    output = _call_cli(tool, full_prompt)
+    output = _call_cli(tool, full_prompt, timeout=_SUMMARIZE_TIMEOUT_SECONDS)
     if not output:
         return None
     return {"summary": output, "source": f"cli:{tool}", "model": model}

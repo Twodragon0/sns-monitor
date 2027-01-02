@@ -337,6 +337,8 @@ class TestSummarizeAnalysis:
         data = resp.get_json()
         assert data["source"] == "mirofish"
         assert "AI generated summary" in data["summary"]
+        # (connect, read): leaves room for the LLM step inside the UI's 60 seconds.
+        assert mock_req.call_args.kwargs["timeout"] == (3, 20)
 
     @patch("app.api.analyze.Config")
     def test_summarize_llm_success(self, mock_config, client):

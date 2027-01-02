@@ -542,6 +542,9 @@ class TestCallSummarizeAnthropic:
         assert result["summary"] == "## 요약\n좋은 내용입니다."
         assert result["source"] == "anthropic"
         assert result["model"] == "claude-3"
+        # The dashboard gives up after 60 seconds, so no long wait and no retry.
+        assert mock_anthropic.Anthropic.call_args.kwargs["timeout"] == 30
+        assert mock_anthropic.Anthropic.call_args.kwargs["max_retries"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +567,8 @@ class TestCallSummarizeOpenai:
         assert result["summary"] == "## GPT Summary\nContent here."
         assert result["source"] == "openai"
         assert result["model"] == "gpt-6-luna"
+        assert mock_openai.OpenAI.call_args.kwargs["timeout"] == 30
+        assert mock_openai.OpenAI.call_args.kwargs["max_retries"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -799,3 +804,50 @@ class TestReasoningModels:
         assert (sent["model"], sent["output_config"]) == (mod._get_model_name("anthropic"), {"effort": "low"})
         sent = openai_client.chat.completions.create.call_args[1]
         assert (sent["model"], sent["reasoning_effort"]) == (mod._get_model_name("openai"), "low")
+
+
+# ---------------------------------------------------------------------------
+# Time limit on the SDK-backed CLI path
+# ---------------------------------------------------------------------------
+
+class TestSdkTimeout:
+    def test_anthropic_timeout_disables_retries(self):
+        mock_anthropic = MagicMock()
+        mock_anthropic.Anthropic.return_value = _make_anthropic_mock("ok")
+        with patch.dict(sys.modules, {"anthropic": mock_anthropic}):
+            assert _call_sdk_anthropic("p", timeout=30) == "ok"
+        assert mock_anthropic.Anthropic.call_args.kwargs == {"timeout": 30, "max_retries": 0}
+
+    def test_anthropic_default_keeps_sdk_defaults(self):
+        mock_anthropic = MagicMock()
+        mock_anthropic.Anthropic.return_value = _make_anthropic_mock("ok")
+        with patch.dict(sys.modules, {"anthropic": mock_anthropic}):
+            assert _call_sdk_anthropic("p") == "ok"
+        assert mock_anthropic.Anthropic.call_args.kwargs == {}
+
+    def test_openai_timeout_disables_retries(self):
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value = _make_openai_mock("ok")
+        with patch.dict(sys.modules, {"openai": mock_openai}):
+            assert _call_sdk_openai("p", timeout=30) == "ok"
+        assert mock_openai.OpenAI.call_args.kwargs == {"timeout": 30, "max_retries": 0}
+
+    def test_openai_default_keeps_sdk_defaults(self):
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value = _make_openai_mock("ok")
+        with patch.dict(sys.modules, {"openai": mock_openai}):
+            assert _call_sdk_openai("p") == "ok"
+        assert mock_openai.OpenAI.call_args.kwargs == {}
+
+    @patch("app.services.llm_analyzer._call_sdk_anthropic", return_value="ok")
+    @patch("app.services.llm_analyzer._detect_cli_tools", return_value={"claude_sdk": "python:anthropic"})
+    def test_call_cli_passes_timeout_to_sdk(self, mock_tools, mock_sdk):
+        assert _call_cli("claude", "p", timeout=30) == "ok"
+        assert mock_sdk.call_args.kwargs == {"timeout": 30}
+
+    @patch("app.services.llm_analyzer.subprocess.run")
+    @patch("app.services.llm_analyzer._detect_cli_tools", return_value={"gemini": "/usr/bin/gemini"})
+    def test_call_cli_binary_defaults_to_120_seconds(self, mock_tools, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+        assert _call_cli("gemini", "p") == "ok"
+        assert mock_run.call_args.kwargs["timeout"] == 120

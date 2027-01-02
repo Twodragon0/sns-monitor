@@ -242,7 +242,9 @@ def summarize_analysis():
                 "3) Sentiment overview 4) Notable findings",
                 "format": "markdown",
             },
-            timeout=60,
+            # (connect, read). The dashboard waits 60 seconds in total and the
+            # LLM step below may need 30 of them.
+            timeout=(3, 20),
             verify=Config.MIROFISH_SSL_VERIFY,
         )
         if resp.ok:
