@@ -148,8 +148,8 @@ docker-compose --profile crawlers up -d
    # .env 또는 환경변수 (mirofish 프로젝트 경로)
    export MIROFISH_CONTEXT=/path/to/mirofish   # 예: /Users/yong/Desktop/mirofish 또는 ./mirofish
 
-   # .env.mirofish 에 LLM_API_KEY, ZEP_API_KEY 를 넣습니다 (아래 "OpenAI OAuth 로그인과 MiroFish 키" 참고)
-   cp .env.mirofish.example .env.mirofish
+   # .env.mirofish 의 LLM_API_KEY, ZEP_API_KEY 값을 채웁니다 (아래 "OpenAI OAuth 로그인과 MiroFish 키" 참고)
+   # 이 파일은 git이 추적합니다. 실제 키를 넣은 채로 커밋하지 마세요.
    ```
 
 3. **실행**
@@ -169,20 +169,20 @@ docker-compose --profile crawlers up -d
 
 공개 MiroFish([666ghj/MiroFish](https://github.com/666ghj/MiroFish), 2027-01-02 확인)는 `.env.mirofish`의 **`LLM_API_KEY`와 `ZEP_API_KEY`가 없으면 시작하지 않습니다.** OpenAI(OAuth) 로그인만으로는 MiroFish 분석을 쓸 수 없습니다.
 
-- 백엔드는 MiroFish를 호출할 때 로그인 사용자의 액세스 토큰을 `Authorization: Bearer <token>`과 `X-OpenAI-Access-Token` 헤더로 함께 보냅니다.
+- 백엔드의 MiroFish 브리지(`/api/analysis/*`)는 유효한 세션 액세스 토큰이 있으면 `Authorization: Bearer <token>`과 `X-OpenAI-Access-Token` 헤더를 함께 보냅니다. URL 요약(`/api/analyze/summarize`)은 보내지 않습니다.
 - 공개 MiroFish는 이 헤더를 읽지 않고 항상 `LLM_API_KEY`로 LLM을 호출합니다. 로그인 토큰으로 호출하게 하려면 이 헤더를 읽도록 고친 MiroFish가 필요합니다.
 
 로그인 자체는 다음 용도로 계속 쓰입니다.
 
 1. **환경 변수** (`.env` 또는 docker-compose)
-   - `AUTH_REQUIRED_FOR_ANALYSIS=true` 로 설정 시 분석·MiroFish는 로그인 필수
+   - `AUTH_REQUIRED_FOR_ANALYSIS=true`를 백엔드 환경변수로 설정하면 인증 데코레이터가 붙은 분석 API(그래프 구축, AI 요약 등)에 로그인이 필요합니다. MiroFish 상태 확인과 URL 요약에는 적용되지 않습니다. `docker-compose.yml`은 이 변수를 백엔드에 넘기지 않으므로 compose에서는 직접 추가해야 합니다
    - `OPENAI_OAUTH_CLIENT_ID`, `OPENAI_OAUTH_CLIENT_SECRET`, `OAUTH_REDIRECT_URI`
    - `OAUTH_AUTHORIZE_URL`, `OAUTH_TOKEN_URL` (OpenAI IdP 주소)
    - `FRONTEND_URL`, `SECRET_KEY`, `CORS_ORIGINS`
 
 2. **동작**
    - 사용자가 「OpenAI(GPT)로 로그인」 → 백엔드 세션에 액세스 토큰 저장
-   - 백엔드 자체 LLM 분석·요약(MiroFish를 거치지 않는 경로)은 이 토큰으로 OpenAI API를 호출할 수 있습니다
+   - 백엔드 자체 LLM 분석·요약(MiroFish를 거치지 않는 경로)은 다른 키가 없을 때 이 토큰으로 OpenAI API 호출을 시도합니다. 실제로 되는지는 토큰의 권한에 달려 있습니다
 
 ## Verify DCInside/Naver Cafe in Docker
 
