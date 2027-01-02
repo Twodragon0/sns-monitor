@@ -422,7 +422,7 @@ def _handle_channel_all_group_a_local() -> dict:
     }
 
 
-def _handle_channel_specific_local(group_id: str, requested_handle: str) -> dict:
+def _handle_channel_specific_local(requested_handle: str) -> dict:
     """Look up a specific channel handle in the local youtube/channels dir."""
     youtube_dir = os.path.join(Config.LOCAL_DATA_DIR, 'youtube', 'channels')
     matching = _find_channel_files_local(youtube_dir, requested_handle)
@@ -431,10 +431,6 @@ def _handle_channel_specific_local(group_id: str, requested_handle: str) -> dict
         matching.sort(key=lambda x: x[1], reverse=True)
         _, _, channel_data = matching[0]
         logger.info("Found channel data for %s in local dir", requested_handle)
-
-    if group_id == 'group-a' and not channel_data:
-        # Group A also triggers crawler
-        _trigger_youtube_crawler(requested_handle)
 
     if channel_data:
         videos, total_comments, total_vtuber_comments, total_vtuber_likes = (
@@ -474,30 +470,6 @@ def _handle_channel_specific_local(group_id: str, requested_handle: str) -> dict
     }
 
 
-def _trigger_youtube_crawler(requested_handle: str) -> None:
-    """Fire-and-forget YouTube crawler trigger."""
-    try:
-        import requests as req_lib
-    except ImportError:
-        logger.warning("requests module not available, cannot trigger crawler")
-        return
-    try:
-        url = os.environ.get('YOUTUBE_CRAWLER_ENDPOINT', 'http://youtube-crawler:5000/invoke')
-        req_lib.post(
-            url,
-            json={
-                'type': 'channel',
-                'channels': [requested_handle],
-                'max_videos': 10,
-                'max_comments_per_video': 100,
-            },
-            timeout=5,
-        )
-        logger.info("Triggered YouTube crawler for %s", requested_handle)
-    except Exception as e:
-        logger.error("Error triggering YouTube crawler for %s: %s", requested_handle, e, exc_info=True)
-
-
 def _handle_channel_local(group_id: str) -> dict:
     """Unified local channel handler."""
     query_params = dict(request.args) if request.args else {}
@@ -527,7 +499,7 @@ def _handle_channel_local(group_id: str) -> dict:
     if not requested_handle.startswith('@'):
         requested_handle = '@' + requested_handle
     logger.debug("%s - Requested channel handle: %s", group_id, requested_handle)
-    return _handle_channel_specific_local(group_id, requested_handle)
+    return _handle_channel_specific_local(requested_handle)
 
 
 # ---------------------------------------------------------------------------
