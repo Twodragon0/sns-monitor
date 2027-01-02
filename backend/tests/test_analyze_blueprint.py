@@ -390,6 +390,9 @@ class TestSummarizeAnalysis:
         with patch("requests.post", side_effect=Exception("no mirofish")):
             with patch("app.services.llm_analyzer.summarize_with_llm") as mock_llm:
                 mock_llm.return_value = {"summary": "LLM 요약 결과", "source": "anthropic"}
+                with client.session_transaction() as sess:
+                    sess["session_api_key"] = "sk-session"
+                    sess["session_api_provider"] = "anthropic"
                 resp = client.post(
                     "/api/analyze/summarize",
                     json={
@@ -401,7 +404,13 @@ class TestSummarizeAnalysis:
                 )
         assert resp.status_code == 200
         data = resp.get_json()
-        assert "summary" in data
+        assert data == {"summary": "LLM 요약 결과", "source": "anthropic"}
+        assert mock_llm.call_args.kwargs == {
+            "oauth_token": None,
+            "token_provider": None,
+            "session_api_key": "sk-session",
+            "session_api_provider": "anthropic",
+        }
 
     @patch("app.api.analyze.Config")
     def test_fmt_num_none_returns_zero(self, mock_config, client):
@@ -466,3 +475,74 @@ class TestSummarizeAnalysis:
         data = resp.get_json()
         assert "summary" in data
         assert "수집된 본문" in data["summary"]
+
+
+class TestRunWithDeadline:
+    """Calls left open after their limit must not pile up."""
+
+    def test_open_calls_are_capped_and_slots_come_back(self):
+        import threading
+
+        from app.api.analyze import _run_with_deadline
+
+        slots = threading.BoundedSemaphore(2)
+        release = threading.Event()
+        started = []
+
+        def _hang():
+            started.append(threading.current_thread())
+            release.wait(10)
+            return "late"
+
+        try:
+            for _ in range(2):
+                with pytest.raises(TimeoutError):
+                    _run_with_deadline(_hang, 0.05, slots)
+            # Both slots are held by calls that are still open: skip, do not start a third.
+            for _ in range(5):
+                with pytest.raises(RuntimeError):
+                    _run_with_deadline(_hang, 0.05, slots)
+            assert len(started) == 2
+            assert all(t.is_alive() for t in started)
+        finally:
+            release.set()
+
+        for t in started:
+            t.join(5)
+        assert not any(t.is_alive() for t in started)
+        assert _run_with_deadline(lambda: "ok", 1, slots) == "ok"
+
+    def test_errors_and_results_pass_through_and_free_the_slot(self):
+        import threading
+
+        from app.api.analyze import _run_with_deadline
+
+        slots = threading.BoundedSemaphore(1)
+
+        def _fail():
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError):
+            _run_with_deadline(_fail, 1, slots)
+        assert _run_with_deadline(lambda: 7, 1, slots) == 7
+
+    @patch("app.api.analyze.Config")
+    def test_summarize_skips_both_services_when_no_slot_is_free(self, mock_config, client):
+        import threading
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        full = threading.BoundedSemaphore(1)
+        full.acquire()
+        with patch("app.api.analyze._analysis_service_slots", full), \
+                patch("app.api.analyze._llm_summary_slots", full), \
+                patch("requests.post") as mock_req, \
+                patch("app.services.llm_analyzer.summarize_with_llm") as mock_llm:
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
+        mock_req.assert_not_called()
+        mock_llm.assert_not_called()

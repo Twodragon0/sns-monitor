@@ -20,13 +20,25 @@ _ANALYSIS_SERVICE_SECONDS = 20
 _LLM_SUMMARY_SECONDS = 30
 
 
-def _run_with_deadline(fn, seconds):
+# A call that passes its limit is left to end on its own, which a service that
+# keeps sending a little can delay for a long time. Each service gets as many
+# open calls as a gunicorn worker has request threads (docker/Dockerfile.api);
+# past that the step is skipped instead of adding another thread.
+_MAX_OPEN_CALLS = 4
+_analysis_service_slots = threading.BoundedSemaphore(_MAX_OPEN_CALLS)
+_llm_summary_slots = threading.BoundedSemaphore(_MAX_OPEN_CALLS)
+
+
+def _run_with_deadline(fn, seconds, slots):
     """Return fn(), or raise TimeoutError once `seconds` have passed.
 
     A network timeout only limits the wait for the next bytes, so a server
     that keeps sending a little can hold a call open far longer. After the
-    deadline the call is left to finish on its own in a daemon thread.
+    deadline the call is left to finish in a daemon thread, and it keeps its
+    slot until then. Raises RuntimeError without calling fn when no slot is free.
     """
+    if not slots.acquire(blocking=False):
+        raise RuntimeError("earlier calls are still open")
     outcome = {}
 
     def _target():
@@ -34,9 +46,15 @@ def _run_with_deadline(fn, seconds):
             outcome["value"] = fn()
         except Exception as e:  # handed back to the caller below
             outcome["error"] = e
+        finally:
+            slots.release()
 
     worker = threading.Thread(target=_target, daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        slots.release()
+        raise
     worker.join(seconds)
     if worker.is_alive():
         raise TimeoutError(f"no result after {seconds} seconds")
@@ -278,7 +296,9 @@ def summarize_analysis():
                 verify=Config.MIROFISH_SSL_VERIFY,
             )
 
-        resp = _run_with_deadline(_ask_analysis_service, _ANALYSIS_SERVICE_SECONDS)
+        resp = _run_with_deadline(
+            _ask_analysis_service, _ANALYSIS_SERVICE_SECONDS, _analysis_service_slots
+        )
         if resp.ok:
             try:
                 report = resp.json()
@@ -313,7 +333,9 @@ def summarize_analysis():
             'session_api_provider': _str_or_none(session.get('session_api_provider')),
         }
         llm_result = _run_with_deadline(
-            lambda: summarize_with_llm(document, **llm_kwargs), _LLM_SUMMARY_SECONDS
+            lambda: summarize_with_llm(document, **llm_kwargs),
+            _LLM_SUMMARY_SECONDS,
+            _llm_summary_slots,
         )
         if llm_result and llm_result.get("summary"):
             return jsonify(llm_result)
