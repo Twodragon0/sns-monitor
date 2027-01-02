@@ -563,3 +563,60 @@ class TestRunWithDeadline:
         assert resp.get_json()["source"] == "local"
         mock_req.assert_not_called()
         mock_llm.assert_not_called()
+
+
+class TestSummaryTurns:
+    """A worker keeps one request thread free of waiting summaries."""
+
+    def test_one_turn_fewer_than_request_threads(self):
+        from app.api import analyze
+
+        # docker/Dockerfile.api starts gunicorn with --threads 4.
+        assert analyze._MAX_OPEN_CALLS - 1 == 3
+        for _ in range(3):
+            assert analyze._summary_turns.acquire(blocking=False)
+        try:
+            assert not analyze._summary_turns.acquire(blocking=False)
+        finally:
+            for _ in range(3):
+                analyze._summary_turns.release()
+
+    @patch("app.api.analyze.Config")
+    def test_no_turn_returns_local_summary_without_calling_services(self, mock_config, client):
+        import threading
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        taken = threading.BoundedSemaphore(1)
+        taken.acquire()
+        with patch("app.api.analyze._summary_turns", taken), \
+                patch("requests.post") as mock_req, \
+                patch("app.services.llm_analyzer.summarize_with_llm") as mock_llm:
+            resp = client.post(
+                "/api/analyze/summarize",
+                json={"result": {"platform": "youtube", "title": "Test Video"}},
+            )
+        assert resp.status_code == 200
+        assert resp.get_json()["source"] == "local"
+        mock_req.assert_not_called()
+        mock_llm.assert_not_called()
+
+    @patch("app.api.analyze.Config")
+    def test_turn_is_given_back_after_success_and_after_failure(self, mock_config, client):
+        import threading
+
+        mock_config.MIROFISH_ENDPOINT = "http://localhost:9999"
+        mock_config.MIROFISH_SSL_VERIFY = False
+        one = threading.BoundedSemaphore(1)
+        ok = MagicMock(ok=True)
+        ok.json.return_value = {"report": "AI generated summary"}
+        with patch("app.api.analyze._summary_turns", one):
+            for side_effect, source in ((None, "mirofish"), (Exception("down"), "local"), (None, "mirofish")):
+                with patch("requests.post", return_value=ok, side_effect=side_effect), \
+                        patch("app.services.llm_analyzer.summarize_with_llm", return_value=None):
+                    resp = client.post(
+                        "/api/analyze/summarize",
+                        json={"result": {"platform": "youtube", "title": "Test Video"}},
+                    )
+                assert resp.get_json()["source"] == source
+        assert one.acquire(blocking=False)
