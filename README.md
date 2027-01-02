@@ -182,7 +182,7 @@ docker-compose --profile crawlers up -d
 
 2. **동작**
    - 사용자가 「OpenAI(GPT)로 로그인」 → 백엔드 세션에 액세스 토큰 저장
-   - 백엔드 자체 LLM 분석·요약(MiroFish를 거치지 않는 경로)은 다른 키가 없을 때 이 토큰으로 OpenAI API 호출을 시도합니다. 실제로 되는지는 토큰의 권한에 달려 있습니다
+   - 백엔드 자체 LLM 분석·요약(MiroFish를 거치지 않는 경로)은 `LLM_PROVIDER`가 비어 있고 다른 키가 없을 때 이 토큰으로 OpenAI API 호출을 시도합니다. 실제로 되는지는 토큰의 권한에 달려 있습니다
 
 ## Verify DCInside/Naver Cafe in Docker
 
