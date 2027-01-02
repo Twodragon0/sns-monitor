@@ -134,11 +134,6 @@ scripts/                          # 유틸리티 스크립트
   seed_sample_data.py
   set_naver_cookie.py
   naver_cookie_helper.html
-chrome-extension/                 # 브라우저 확장 (YouTube, Twitter 콘텐츠 스크립트)
-  manifest.json
-  content-youtube.js
-  content-twitter.js
-  popup.html / popup.js
 local-data/                       # 런타임 JSON 스토리지 (Docker volume mount)
 ```
 
